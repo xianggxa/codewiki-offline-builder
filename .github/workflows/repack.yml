@@ -1,0 +1,43 @@
+name: Repack CodeWiki offline
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/repack.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  repack:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CodeWiki-Windows-x64-offline
+          run-id: 46382591588
+          github-token: ${{ github.token }}
+          path: original
+      - name: Compress and verify
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem original -Filter '*.zip' | Select-Object -First 1
+          if (!$zip) { throw 'Missing source ZIP' }
+          $seven = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+          if (!$seven) { $seven = "$env:ProgramFiles\7-Zip\7z.exe" }
+          & $seven x $zip.FullName "-o$env:RUNNER_TEMP\repack" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          New-Item -ItemType Directory -Force volumes | Out-Null
+          & $seven a -t7z -mx=9 -m0=LZMA2 -md=256m -mfb=273 -ms=on -mmt=2 -v35m volumes\CodeWiki.7z "$env:RUNNER_TEMP\repack\*"
+          if ($LASTEXITCODE -ne 0) { throw 'Compression failed' }
+          & $seven t volumes\CodeWiki.7z.001
+          if ($LASTEXITCODE -ne 0) { throw 'Verification failed' }
+          Get-ChildItem volumes -File | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_.Name } | Set-Content volumes\SHA256SUMS.txt -Encoding ASCII
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeWiki-7z-volumes
+          path: volumes/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
