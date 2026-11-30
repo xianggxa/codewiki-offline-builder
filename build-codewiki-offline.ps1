@@ -15,12 +15,11 @@ function Asset($repo,$pattern){
 $p=Asset 'astral-sh/python-build-standalone' '^cpython-3\.12\.\d+\+\d+-x86_64-pc-windows-msvc-install_only\.tar\.gz$'
 Run tar.exe @('-xzf',$p,'-C',$root)
 $py="$root\python\python.exe"
-$n=@(Invoke-RestMethod 'https://nodejs.org/dist/index.json' | Where-Object {$_.version -match '^v22\.'} | Select-Object -First 1)[0].version
-$name="node-$n-win-x64"
-$f="$env:RUNNER_TEMP\$name.zip"
-Invoke-WebRequest -UseBasicParsing "https://nodejs.org/dist/$n/$name.zip" -OutFile $f
-Expand-Archive $f $root
-Rename-Item "$root\$name" nodejs
+$nodeExe=(Get-Command node.exe -ErrorAction Stop).Source
+$nodeHome=Split-Path $nodeExe
+Write-Host "Copying runner Node.js from $nodeHome"
+if(!(Test-Path "$nodeHome\npm.cmd")){throw 'Runner Node.js missing npm'}
+Copy-Item $nodeHome "$root\nodejs" -Recurse -Force
 $g=Asset 'git-for-windows/git' '^MinGit-\d+\.\d+\.\d+(?:\.\d+)?-64-bit\.zip$'
 Expand-Archive $g "$root\git"
 $env:PATH="$root\python;$root\python\Scripts;$root\nodejs;$root\git\cmd;$env:PATH"
