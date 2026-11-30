@@ -1,0 +1,57 @@
+name: Repack CodeWiki encrypted volumes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/repack-encrypted.yml']
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Source build run ID
+        required: true
+        default: '46382591588'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  repack:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CodeWiki-Windows-x64-offline
+          run-id: ${{ inputs.source_run_id || '46382591588' }}
+          github-token: ${{ github.token }}
+          path: original
+      - name: Compress and verify both layers
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem original -Filter '*.zip' | Select-Object -First 1
+          if (!$zip) { throw 'Missing source ZIP' }
+          $seven = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+          if (!$seven) { $seven = "$env:ProgramFiles\7-Zip\7z.exe" }
+          $src = Join-Path $env:RUNNER_TEMP 'codewiki-source'
+          & $seven x $zip.FullName "-o$src" -y
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          New-Item -ItemType Directory -Force inner, output | Out-Null
+          & $seven a -t7z -mx=9 -m0=LZMA2 -md=256m -mfb=273 -ms=on -mmt=2 -p123456 -mhe=on -v34900000b inner\CodeWiki.7z "$src\*"
+          if ($LASTEXITCODE -ne 0) { throw 'Inner compression failed' }
+          & $seven t -p123456 inner\CodeWiki.7z.001
+          if ($LASTEXITCODE -ne 0) { throw 'Inner verification failed' }
+          Get-ChildItem inner -File | Sort-Object Name | ForEach-Object {
+            $target = Join-Path (Resolve-Path output).Path ($_.Name + '.7z')
+            & $seven a -t7z -mx=9 -p123456 -mhe=on $target $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw 'Outer compression failed' }
+            & $seven t -p123456 $target
+            if ($LASTEXITCODE -ne 0) { throw 'Outer verification failed' }
+            if ((Get-Item $target).Length -gt 35000000) { throw 'Volume exceeds 35 MB' }
+          }
+          Get-ChildItem output -Filter '*.7z' | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_.Name } | Set-Content output\SHA256SUMS.txt -Encoding ASCII
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeWiki-encrypted-volumes
+          path: output/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
