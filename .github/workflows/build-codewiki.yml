@@ -1,0 +1,35 @@
+name: Build CodeWiki Windows Offline
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build-codewiki-offline.ps1'
+      - '.github/workflows/build-codewiki.yml'
+  workflow_dispatch:
+    inputs:
+      codewiki_ref:
+        description: CodeWiki ref
+        default: main
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build portable package
+        shell: powershell
+        env:
+          CODEWIKI_REF: ${{ inputs.codewiki_ref || 'main' }}
+        run: .\build-codewiki-offline.ps1 -OutputDir "$env:GITHUB_WORKSPACE\dist" -CodeWikiRef $env:CODEWIKI_REF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeWiki-Windows-x64-offline
+          path: dist/CodeWiki-Offline-Windows-x64-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
