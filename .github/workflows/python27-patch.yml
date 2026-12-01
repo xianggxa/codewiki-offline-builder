@@ -10,7 +10,7 @@ permissions:
 jobs:
   patch:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -153,7 +153,7 @@ jobs:
           assert ast.dump(parse_compatible("def f():\n    return 1\n")) == ast.dump(ast.parse("def f():\n    return 1\n"))
           with tempfile.TemporaryDirectory() as td:
               p = pathlib.Path(td) / "sample.py"
-              source = "# coding: gbk\n# 中文\nprint 1\n"
+              source = "# coding: gbk\n# \u4e2d\u6587\nprint 1\n"
               p.write_bytes(source.encode("gbk"))
               assert safe_open_text(pathlib.Path(td), p) == source
           print("Patch applies and compatibility smoke tests passed")
