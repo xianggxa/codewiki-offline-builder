@@ -1,0 +1,164 @@
+name: Build Python 2.7 compatibility patch
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/python27-patch.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  patch:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CodeWiki-Windows-x64-offline
+          run-id: 46382591588
+          github-token: ${{ github.token }}
+          path: original
+      - name: Extract actual deployment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem original -Filter '*.zip' | Select-Object -First 1
+          if (!$zip) { throw 'Missing deployment ZIP' }
+          Expand-Archive $zip.FullName deployed
+          $root = Get-ChildItem deployed -Filter launcher.py -Recurse | Select-Object -First 1
+          if (!$root) { throw 'Missing portable launcher' }
+          "PORTABLE=$($root.Directory.FullName)" >> $env:GITHUB_ENV
+      - name: Generate and test patch
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import os, sys, pathlib, subprocess, tempfile, shutil
+          root = pathlib.Path(os.environ["PORTABLE"])
+          site = root / "python" / "Lib" / "site-packages"
+          rel = pathlib.Path("codewiki/src/be/dependency_analyzer")
+          work = pathlib.Path(tempfile.mkdtemp())
+          out = pathlib.Path.cwd() / "output"
+          out.mkdir()
+          git = str(root / "git" / "cmd" / "git.exe")
+          def run(*args):
+              return subprocess.check_output([git, *args], cwd=work)
+          analyzer = rel / "analyzers/python.py"
+          security = rel / "utils/security.py"
+          for path in (analyzer, security):
+              (work / path).parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(site / path, work / path)
+          run("init", "-q")
+          run("config", "core.autocrlf", "false")
+          run("add", ".")
+          run("-c", "user.name=CodeWiki", "-c", "user.email=patch@example.invalid", "commit", "-qm", "original")
+          helper = '''import ast
+          import difflib
+          import threading
+          import warnings
+
+          _lock = threading.Lock()
+          _tool = None
+
+          def parse_compatible(source):
+              global _tool
+              try:
+                  return ast.parse(source)
+              except SyntaxError as original:
+                  try:
+                      with _lock:
+                          if _tool is None:
+                              with warnings.catch_warnings():
+                                  warnings.simplefilter("ignore", DeprecationWarning)
+                                  from lib2to3.refactor import RefactoringTool
+                              _tool = RefactoringTool([
+                                  "lib2to3.fixes.fix_" + name for name in (
+                                      "except", "print", "raise", "exec", "numliterals",
+                                      "ne", "tuple_params", "repr", "unicode"
+                                  )
+                              ])
+                          converted = str(_tool.refactor_string(source + ("" if source.endswith("\\n") else "\\n"), "<python2>"))
+                      tree = ast.parse(converted)
+                  except Exception as exc:
+                      raise original from exc
+                  # Align unchanged lines exactly; map changed blocks monotonically.
+                  old, new = source.splitlines(), converted.splitlines()
+                  mapping = {}
+                  for tag, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+                      for i in range(c, d):
+                          mapping[i + 1] = min(max(1, len(old)), a + 1 + min(i-c, max(0, b-a-1)))
+                  for node in ast.walk(tree):
+                      for attr in ("lineno", "end_lineno"):
+                          value = getattr(node, attr, None)
+                          if value is not None:
+                              setattr(node, attr, mapping.get(value, value))
+                      if getattr(node, "end_lineno", None) is not None and getattr(node, "lineno", None) is not None:
+                          node.end_lineno = max(node.lineno, node.end_lineno)
+                  return tree
+          '''
+          helper_path = rel / "analyzers/python27_compat.py"
+          (work / helper_path).write_text(helper, encoding="utf-8", newline="\n")
+          def edit(path, old, new):
+              p = work / path
+              raw = p.read_bytes()
+              eol = b"\r\n" if b"\r\n" in raw else b"\n"
+              old, new = [s.encode().replace(b"\n", eol) for s in (old,new)]
+              if raw.count(old) != 1:
+                  raise RuntimeError(f"Expected exactly one anchor in {path}: {old!r}")
+              p.write_bytes(raw.replace(old,new))
+          edit(analyzer, "tree = ast.parse(self.content)", "from .python27_compat import parse_compatible\ntree = parse_compatible(self.content)".replace("\ntree", "\n                tree"))
+          edit(security, 'with os.fdopen(fd, "r", encoding=encoding, errors="replace") as f:\n            return f.read()', '''with os.fdopen(fd, "rb") as f:
+                      data = f.read()
+                  if target.suffix.lower() in (".py", ".pyw", ".pyx"):
+                      import io
+                      import tokenize
+                      import re
+                      try:
+                          declared, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+                          return data.decode(declared).replace("\\r\\n", "\\n").replace("\\r", "\\n")
+                      except (SyntaxError, UnicodeError, LookupError):
+                          cookie = re.search(br"coding[:=]\\s*([-\\w.]+)", b"\\n".join(data.splitlines()[:2]))
+                          if cookie:
+                              raise
+                          for enc in ("utf-8-sig", "gb18030"):
+                              try:
+                                  return data.decode(enc).replace("\\r\\n", "\\n").replace("\\r", "\\n")
+                              except UnicodeError:
+                                  pass
+                  return data.decode(encoding, errors="replace").replace("\\r\\n", "\\n").replace("\\r", "\\n")''')
+          run("add", ".")
+          patch = run("diff", "--cached", "--binary", "--full-index")
+          (out / "codewiki-python27.patch").write_bytes(patch)
+          run("reset", "--hard", "HEAD")
+          run("apply", "--check", str(out / "codewiki-python27.patch"))
+          run("apply", str(out / "codewiki-python27.patch"))
+          # Test the exact patched installed package with its bundled Python.
+          for path in (analyzer, security, helper_path):
+              shutil.copyfile(work / path, site / path)
+          sys.path.insert(0, str(site))
+          import ast
+          from codewiki.src.be.dependency_analyzer.analyzers.python27_compat import parse_compatible
+          from codewiki.src.be.dependency_analyzer.analyzers.python import analyze_python_file
+          from codewiki.src.be.dependency_analyzer.utils.security import safe_open_text
+          src = "def f((x,y)):\n    try:\n        print x, y\n        return g(0755L)\n    except Exception, e:\n        raise ValueError, e\n\ndef g(x):\n    return x\n"
+          tree = parse_compatible(src)
+          assert [n.lineno for n in tree.body if isinstance(n, ast.FunctionDef)] == [1, 8]
+          nodes, edges, _ = analyze_python_file("sample.py", src)
+          assert len(nodes) >= 2, nodes
+          assert any("g" in edge.callee for edge in edges), edges
+          assert ast.dump(parse_compatible("def f():\n    return 1\n")) == ast.dump(ast.parse("def f():\n    return 1\n"))
+          with tempfile.TemporaryDirectory() as td:
+              p = pathlib.Path(td) / "sample.py"
+              source = "# coding: gbk\n# 中文\nprint 1\n"
+              p.write_bytes(source.encode("gbk"))
+              assert safe_open_text(pathlib.Path(td), p) == source
+          print("Patch applies and compatibility smoke tests passed")
+          '@ | Set-Content -Encoding UTF8 build_patch.py
+          & "$env:PORTABLE\python\python.exe" -X utf8 build_patch.py
+          if ($LASTEXITCODE -ne 0) { throw 'Patch generation or tests failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeWiki-Python27-patch
+          path: output/codewiki-python27.patch
+          if-no-files-found: error
+          retention-days: 7
