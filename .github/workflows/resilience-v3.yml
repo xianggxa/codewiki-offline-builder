@@ -1,0 +1,50 @@
+name: Build CodeWiki resilient V3 patch
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/resilience-v3.yml', 'scripts/build-resilience-v3.py']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  patch:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: CodeWiki-Windows-x64-offline
+          run-id: 46382591588
+          github-token: ${{ github.token }}
+          path: original
+      - uses: actions/download-artifact@v4
+        with:
+          name: CodeWiki-Python27-patch-v2
+          run-id: 46591396574
+          github-token: ${{ github.token }}
+          path: v2
+      - name: Extract original portable deployment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem original -Filter '*.zip' | Select-Object -First 1
+          if (!$zip) { throw 'Missing deployment ZIP' }
+          & 7z x $zip.FullName '-odeployed' -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          $root = Get-ChildItem deployed -Filter launcher.py -Recurse | Select-Object -First 1
+          if (!$root) { throw 'Missing portable launcher' }
+          "PORTABLE=$($root.Directory.FullName)" >> $env:GITHUB_ENV
+      - name: Generate and verify patches with bundled Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:PORTABLE\python\python.exe" -X utf8 scripts/build-resilience-v3.py
+          if ($LASTEXITCODE -ne 0) { throw 'V3 patch verification failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodeWiki-resilience-v3
+          path: output/
+          if-no-files-found: error
+          retention-days: 14
