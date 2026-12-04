@@ -212,14 +212,26 @@ edit(llm, '''    choice = response.choices[0]
     if message is None:
         raise ValueError(f"Invalid LLM response from {model}: missing choice message")
     content = getattr(message, "content", None)''')
+def edit_function(path, name, next_name, old, new):
+    p = work / path
+    raw = p.read_bytes()
+    eol = b"\r\n" if b"\r\n" in raw else b"\n"
+    start = raw.index(("def " + name + "(").encode())
+    end = raw.index(("def " + next_name + "(").encode(), start)
+    section = raw[start:end]
+    old, new = [value.encode().replace(b"\n", eol) for value in (old, new)]
+    if section.count(old) != 1:
+        raise RuntimeError(f"Expected one anchor in {path}:{name}, found {section.count(old)}")
+    p.write_bytes(raw[:start] + section.replace(old, new) + raw[end:])
+
 # Keep existing batch keys and prompts unchanged; progress visible during retries.
-edit(cluster, '    if completer is not None:\n        response = completer(prompt)', '''    import time
+edit_function(cluster, '_cluster_via_llm', '_merge_module_trees', '    if completer is not None:\n        response = completer(prompt)', '''    import time
     started = time.monotonic()
     logger.info("LLM clustering request started: %s, %d candidates, %d prompt chars",
                 module_label, len(leaf_nodes), len(prompt))
     if completer is not None:
         response = completer(prompt)''')
-edit(cluster, '''        response = call_llm(prompt, config, model=config.cluster_model)
+edit_function(cluster, '_cluster_via_llm', '_merge_module_trees', '''        response = call_llm(prompt, config, model=config.cluster_model)
 
     if not response:''', '''        response = call_llm(prompt, config, model=config.cluster_model)
     logger.info("LLM clustering response received: %s, %.1fs, %d chars",
