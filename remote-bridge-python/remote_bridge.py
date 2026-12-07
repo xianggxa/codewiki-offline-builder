@@ -5,6 +5,7 @@
 PTY bytes are logged only when transfer tracing is enabled, after manual login.
 """
 import argparse
+import base64
 import codecs
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
@@ -37,11 +38,12 @@ CAPTURE_QUEUE_LIMIT = 512 * 1024
 PENDING_LIMIT = 256 * 1024
 RECOVERY_INTERRUPT_TIMEOUT = 3
 RECOVERY_PROBE_TIMEOUT = 3
-PTY_WRITE_TIMEOUT = 5
-PTY_DATA_WRITE_BYTES = 768
+PTY_WRITE_TIMEOUT = 20
+PTY_REPLY_TIMEOUT = 15
+PTY_WRITE_BATCH_BYTES = 16 * 1024
 CLEANUP_RECOVERY_TIMEOUT = 1.5
 DEFAULT_PTY_READER = 'incremental'
-VERSION = '1.9.0'
+VERSION = '1.9.1'
 FAST_PYWINPTY_VERSION = '3.1.2'
 LOG = logging.getLogger('remote_bridge')
 LOG.addHandler(logging.NullHandler())
@@ -375,31 +377,21 @@ def wrap_command(command, token):
                 token=token, command=shlex.quote(command))
 
 
-def packet_fragments(command):
-    # Encode shell control characters and backslashes for POSIX printf %b.
-    # Each fragment becomes a complete shell assignment, never a continuation.
-    # Reserve space for the assignment, nonce and acknowledgement command.
-    limit = transfer.FRAGMENT_LINE_BYTES - 52
-    piece = ''
-    for char in command:
-        if char == chr(92):
-            char = char * 2
-        elif not char.isascii() or ord(char) < 32 or ord(char) == 127:
-            char = ''.join(chr(92) + '{:04o}'.format(byte) for byte in char.encode('utf-8'))
-        if len(shlex.quote(piece + char)) > limit:
-            yield shlex.quote(piece)
-            piece = ''
-        piece += char
-    if piece:
-        yield shlex.quote(piece)
+def packet_fragments(payload):
+    # Base64 keeps the command out of the shell grammar during staging.
+    encoded = base64.b64encode(payload).decode('ascii')
+    prefix = '_rbd=${_rbd}'
+    width = transfer.FRAGMENT_LINE_BYTES - len(prefix) - 1
+    return [prefix + encoded[i:i + width] for i in range(0, len(encoded), width)]
 
 
-def packed_command(token, with_input=False):
+def packed_command(token, with_input=False, block=None):
     # Split the delimiters and the nonce in the input so echoes cannot match.
     return ("(trap : INT;printf '\\n@%s@\\n' {token};"
-            "(trap - INT;eval \"$(printf %b \"$_rbd\")\"){stdin};"
+            "(trap - INT;{args}eval \"$(printf %s \"$_rbd\"|base64 -d)\"){stdin};"
             "printf '\\n@%s:%s__\\n' {token} \"$?\")\r").format(
-                token=token, stdin='' if with_input else '</dev/null')
+                token=token, args='' if block is None else 'set -- {:d};'.format(block),
+                stdin='' if with_input else '</dev/null')
 
 
 def ping(host, slot=None):
@@ -573,20 +565,23 @@ class SSHSession:
             raise result
         return result
 
-    def write_data(self, lines, offset, deadline):
-        wire = ''
-        wire_offset = 0
+    def write_data(self, lines, offset, deadline, *, framing='data'):
+        batch = []
+        size = wire_offset = 0
         for line in lines:
-            item = line + '\r'
-            if len(item) > PTY_DATA_WRITE_BYTES:
-                raise ValueError('data line exceeds PTY write budget')
-            if len(wire) + len(item) > PTY_DATA_WRITE_BYTES:
-                self.write_managed(wire, 'data', deadline, offset=offset, wire_offset=wire_offset)
-                wire_offset += len(wire)
-                wire = ''
-            wire += item
-        if wire:
-            self.write_managed(wire, 'data', deadline, offset=offset, wire_offset=wire_offset)
+            length = len(line) + 1
+            if length > transfer.FRAGMENT_LINE_BYTES or '\r' in line or '\n' in line:
+                raise ValueError('line exceeds PTY input budget or contains a line break')
+            if size + length > PTY_WRITE_BATCH_BYTES:
+                self.write_managed(''.join(batch), framing, deadline, offset=offset, wire_offset=wire_offset)
+                wire_offset += size
+                batch.clear()
+                size = 0
+            batch.append(line + '\r')
+            size += length
+        if batch:
+            self.write_managed(''.join(batch), framing, deadline, offset=offset, wire_offset=wire_offset)
+        return wire_offset + size
 
     def trace_pty_read(self, data):
         if self.trace_pty and self.ever_prepared:
@@ -989,35 +984,30 @@ class SSHSession:
     def stage_packet(self, command, timeout):
         self._staged_packet = None
         self.command_phase = 'staging'
-        digest = hashlib.sha256(command.encode('utf-8')).hexdigest()
-        fragments = list(packet_fragments(command))
-        ack_timeout = min(timeout or 3, 3)
-        deadline = time.monotonic() + (timeout or 30)
-        LOG.debug('packet_staging fragments=%d line_bytes=%d timeout=%s ack_timeout=%s',
-                  len(fragments), transfer.FRAGMENT_LINE_BYTES, timeout, ack_timeout)
+        payload = command.encode('utf-8')
+        digest = hashlib.sha256(payload).hexdigest()
+        fragments = packet_fragments(payload)
+        deadline = time.monotonic() + (timeout if timeout is not None else 45)
+        LOG.debug('packet_staging fragments=%d line_bytes=%d timeout=%s',
+                  len(fragments), transfer.FRAGMENT_LINE_BYTES, timeout)
         for attempt in range(transfer.FRAGMENT_ATTEMPTS):
             nonce = secrets.token_hex(5)
-            for index, fragment in enumerate(['""'] + fragments):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('packet staging timed out')
-                suffix = nonce + str(index)
-                marker = re.compile('@' + suffix + '!')
-                prefix = '_rbd=' if index == 0 else '_rbd="$_rbd"'
-                line = prefix + fragment + ";printf '\\n@%s!\\n' " + suffix
-                try:
-                    self.packet_exchange(line, marker, min(ack_timeout, remaining), 'stage_ack')
-                except TimeoutError as exc:
-                    raise TimeoutError('PTY acknowledgement missing at fragment {}'.format(index)) from exc
             marker = re.compile('@' + nonce + r':([0-9a-f]{64})@')
-            line = 'h=$(printf %b "$_rbd"|sha256sum);printf "\\n@%s:%s@\\n" ' + nonce + ' "${h%% *}"'
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError('packet checksum timed out')
+            line = 'h=$(printf %s "$_rbd"|base64 -d|sha256sum);printf "\\n@%s:%s@\\n" ' + nonce + ' "${h%% *}"'
+            self.capture_start()
             try:
-                match = self.packet_exchange(line, marker, min(ack_timeout, remaining), 'stage_hash')
+                started = time.monotonic()
+                sent = self.write_data(['_rbd=', *fragments, line], None, deadline, framing='stage_batch')
+                written = time.monotonic()
+                match = self.wait_for(lambda data: marker.search(plain_command_output(data)),
+                                      time_left(deadline, PTY_REPLY_TIMEOUT))
+                LOG.debug('packet_checksum_reply attempt=%d bytes=%d write_ms=%.1f reply_ms=%.1f',
+                          attempt + 1, sent, (written - started) * 1000, (time.monotonic() - written) * 1000)
             except TimeoutError as exc:
+                self.trace_failure('stage_batch')
                 raise TimeoutError('PTY packet checksum response missing') from exc
+            finally:
+                self.capture_start(streaming=True)
             if match.group(1) == digest:
                 self._staged_packet = command
                 return
@@ -1048,7 +1038,7 @@ class SSHSession:
             self.recovering = False
 
     def _execute_locked(self, command, timeout, *, packed=False, input_lines=None, reuse_packet=False,
-                        input_offset=None, cleanup=False):
+                        input_offset=None, block=None, cleanup=False):
         if not self.ready or not self.alive():
             raise RuntimeError('SSH is disconnected or shell has not been prepared')
         token = secrets.token_hex(16)
@@ -1057,7 +1047,7 @@ class SSHSession:
         if packed:
             token = token[:16]
             begin, end = '@' + token + '@', '@' + token + ':'
-            wrapped = packed_command(token, with_input=input_lines is not None)
+            wrapped = packed_command(token, with_input=input_lines is not None, block=block)
         else:
             wrapped = wrap_command(command, token)
         self.capture_start(streaming=True)
@@ -1080,9 +1070,11 @@ class SSHSession:
             dispatched = True
             LOG.info('command_write_returned units=%s', written if isinstance(written, int) else 'unknown')
             if input_lines is not None:
+                # Interactive readline can consume typeahead before the
+                # subshell reads stdin. Wait until the wrapper starts.
                 self.command_phase = 'waiting_input_prompt'
                 self.wait_for(lambda text: True if begin in plain_command_output(text) else None,
-                              time_left(deadline, 8))
+                              time_left(deadline, PTY_REPLY_TIMEOUT))
                 self.command_phase = 'writing_input'
                 self.write_data(input_lines, input_offset, deadline)
             return self.wait_for_command(begin, end, time_left(deadline))
@@ -1337,7 +1329,8 @@ class BridgeServer:
                 terminal['transport'] = 'fast'
             try:
                 if op in ('put', 'get'):
-                    session.verify_echo_off(min(timeout or 8, 8))
+                    echo_timeout = PTY_WRITE_TIMEOUT + PTY_REPLY_TIMEOUT
+                    session.verify_echo_off(min(timeout or echo_timeout, echo_timeout))
                 if op == 'put':
                     key = hashlib.sha256(path.encode('utf-8')).hexdigest()
                     journal = session_dir(self.slot) / 'upload-recovery' / host_key(self.host) / key

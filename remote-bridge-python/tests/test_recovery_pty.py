@@ -1,4 +1,5 @@
 """POSIX PTY integration checks for remote shell wrappers (not bastion login)."""
+import base64
 import codecs
 import os
 from pathlib import Path
@@ -167,7 +168,13 @@ class ShellRecoveryTests(unittest.TestCase):
                     self.assertEqual(err.getvalue(), b'\x01err\r\n')
                     self.assertFalse(sentinel.exists())
                     self.assertEqual(list((Path(directory) / '.remote_bridge_tmp').iterdir()), [])
-                    self.assertTrue(all(len(w.encode()) <= ft.FRAGMENT_LINE_BYTES for w in s.proc.writes))
+                    self.assert_input_line_budget(s)
+
+    def assert_input_line_budget(self, session):
+        for write in session.proc.writes:
+            for line in write.split('\r')[:-1]:
+                self.assertLessEqual(len(line.encode()) + 1, ft.FRAGMENT_LINE_BYTES)
+            self.assertNotIn('\n', write)
 
     def test_long_script_timeout_cleans_staging_and_keeps_session(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -183,7 +190,7 @@ class ShellRecoveryTests(unittest.TestCase):
             self.assertEqual(list((Path(directory) / '.remote_bridge_tmp').iterdir()), [])
             self.assertEqual(s.execute('printf still-ready', 2), (0, 'still-ready'))
 
-    def test_script_upload_retries_one_same_length_hex_corruption(self):
+    def test_script_upload_retries_one_same_length_base64_corruption(self):
         with tempfile.TemporaryDirectory() as directory:
             s = self.open_session('bash')
             root = Path(directory)
@@ -191,10 +198,10 @@ class ShellRecoveryTests(unittest.TestCase):
             corrupted = []
 
             def corrupt_one_line(line):
-                match = re.search(r'[0-9a-f]{80,}', line)
+                match = re.search(r'(?<=\r): ([A-Za-z0-9+/=]{80,})\r', line)
                 if match and not corrupted:
-                    index = match.start()
-                    line = line[:index] + ('0' if line[index] != '0' else '1') + line[index + 1:]
+                    index = match.start(1)
+                    line = line[:index] + ('A' if line[index] != 'A' else 'B') + line[index + 1:]
                     corrupted.append(index)
                 return write(line)
 
@@ -210,8 +217,34 @@ class ShellRecoveryTests(unittest.TestCase):
                     self.assertEqual(result['sha256'], hashlib.sha256(contents).hexdigest())
                     self.assertEqual(dst.read_bytes(), contents)
             self.assertEqual(len(corrupted), 1)
-            self.assertTrue(all(len(w.encode()) <= ft.FRAGMENT_LINE_BYTES for w in s.proc.writes))
-            self.assertTrue(all('\n' not in w and not w.endswith('\\\r') for w in s.proc.writes))
+            self.assert_input_line_budget(s)
+
+    def test_staging_batches_lines_and_retries_only_before_command_dispatch(self):
+        s = self.open_session('dash')
+        write = s.proc.write
+        stages = []
+        dispatched = []
+
+        def corrupt_one_stage(wire):
+            if wire.startswith('_rbd=\r'):
+                stages.append(wire)
+                if len(stages) == 1:
+                    wire = re.sub(r'(?<=\r)_rbd=\$\{_rbd\}[A-Za-z0-9+/=]+\r', '', wire, count=1)
+                    write(wire)
+                    return len(stages[-1])
+            elif 'eval ' in wire:
+                dispatched.append(wire)
+            return write(wire)
+
+        s.proc.write = corrupt_one_stage
+        command = '# ' + 'comment ' * 100 + '\nprintf once'
+        with self.assertLogs('remote_bridge', level='WARNING') as logs:
+            self.assertEqual(s.execute(command, 5), (0, 'once'))
+        self.assertEqual(len(stages), 2)
+        self.assertGreater(stages[0].count('\r'), 5)
+        self.assertEqual(len(dispatched), 1)
+        self.assertTrue(any('packet_hash_mismatch attempt=1' in line for line in logs.output))
+        self.assert_input_line_budget(s)
 
     def test_gbk_keyword_and_plain_exec_timeout_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -321,7 +354,7 @@ class ShellRecoveryTests(unittest.TestCase):
             self.assertLess(totals['fast'][1], totals['standard'][1])
             receivers = [call.args[0] for call in s.stage_packet.call_args_list
                          if 'read -r tag off end n digest method extra' in call.args[0]]
-            self.assertEqual(len(receivers), 1)
+            self.assertEqual(len(receivers), 2)
             self.assertEqual(s.last_file_operation['transport'], 'fast')
             self.assertFalse(s.last_file_operation['fallback'])
             self.assertEqual(s.execute('printf ok', 2), (0, 'ok'))
@@ -486,9 +519,10 @@ class ShellRecoveryTests(unittest.TestCase):
             remote.write_bytes(b'original')
             write = s.proc.write
             attempted, release = threading.Event(), threading.Event()
+            cleanup_prefix = '_rbd=${_rbd}' + base64.b64encode(b'rm -f -- ').decode('ascii')
 
             def blocking_cleanup(wire):
-                if 'rm -f --' in wire:
+                if cleanup_prefix in wire:
                     attempted.set()
                     release.wait(5)
                     return len(wire)
