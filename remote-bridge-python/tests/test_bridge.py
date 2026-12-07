@@ -513,6 +513,26 @@ class BridgeTests(unittest.TestCase):
                     rb.parse_cli(['stop', *operands])
                 self.assertEqual(exit.exception.code, 2)
 
+    def test_remove_owned_state_retries_after_windows_sharing_violation(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(rb, 'BASE_DIR', Path(directory)):
+            rb.save_state('host', {'token': 'owner'})
+            path = rb.state_path('host')
+            unlink = type(path).unlink
+            busy = PermissionError('file is in use')
+            busy.winerror = 32
+            attempts = []
+
+            def unlink_after_poll(state_file):
+                attempts.append(state_file)
+                if len(attempts) == 1:
+                    raise busy
+                unlink(state_file)
+
+            with mock.patch.object(type(path), 'unlink', autospec=True, side_effect=unlink_after_poll):
+                rb.remove_owned_state('host', 'owner')
+            self.assertEqual(attempts, [path, path])
+            self.assertFalse(path.exists())
+
     def test_stop_all_continues_after_an_unreachable_session(self):
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(rb, 'BASE_DIR', Path(directory)), \

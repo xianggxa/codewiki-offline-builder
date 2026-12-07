@@ -162,10 +162,19 @@ def write_json(path, value):
 
 
 def remove_owned_state(host, token, slot=None):
-    state = read_state(host, slot)
-    if state and state.get('token') == token:
-        with contextlib.suppress(OSError):
+    for _ in range(5):
+        state = read_state(host, slot)
+        if not state or state.get('token') != token:
+            return
+        try:
             state_path(host, slot).unlink()
+            return
+        except OSError as exc:
+            # A Windows CLI poll can temporarily hold the file open without
+            # delete sharing. Recheck ownership before trying again.
+            if getattr(exc, 'winerror', None) not in (5, 32, 33):
+                return
+            time.sleep(0.025)
 
 
 def configure_log(host, debug, slot=None):
