@@ -371,7 +371,8 @@ class RemoteFiles:
                                    body='printf "%s\\n" "$b" | fold -w 72')
         # Use block-aligned dd for older coreutils. A short final read is
         # expected at EOF and checked explicitly after decoding.
-        command = ('block=$1\n'
+        command = ('IFS=" " read -r tag block extra || exit 73\n'
+                   '[ "$tag" = : ] && [ -z "$extra" ] || exit 73\n'
                    'case "$block" in ""|*[!0-9]*) exit 73;; esac\n'
                    'if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi\n'
                    'p={path}; off=$((block * {window}))\n'
@@ -384,7 +385,8 @@ class RemoteFiles:
             output = ''
             try:
                 rc, output = self.execute(command, self.download_timeout, packed=True,
-                                          block=block, reuse_packet=True)
+                                          input_lines=[': ' + str(block)], reuse_packet=True,
+                                          input_offset=offset)
                 if rc:
                     raise ValueError('remote block reader failed at byte {} (exit {})'.format(offset, rc))
                 header, _, payload = self.reply_payload(output).partition('\n')
@@ -488,9 +490,9 @@ class RemoteFiles:
             max_block = min(client_block, FAST_UPLOAD_BLOCK) if self.fast else BLOCK
             batch_window = max_block
             compress = self.fast and self.run('command -v gzip >/dev/null', check=False)[0] == 0
-            sentinel = ': rb_' + secrets.token_hex(8)
-            receiver = self.batch_receiver(temp, sentinel)
-            use_receiver = self.fast
+            if self.fast:
+                sentinel = ': rb_' + secrets.token_hex(8)
+                receiver = self.batch_receiver(temp, sentinel)
             send(dict(ready=True, max_block=max_block) if self.fast else dict(ready=True))
             offset = 0
             digest = md5()
@@ -508,12 +510,11 @@ class RemoteFiles:
                 position = 0
                 while position < len(data):
                     chunk = data[position:position + batch_window]
-                    if not use_receiver or not self.append_batch(temp, offset + position, chunk,
-                                                                 compress, receiver, sentinel):
+                    if not self.fast or not self.append_batch(temp, offset + position, chunk,
+                                                              compress, receiver, sentinel):
                         if len(chunk) > MIN_FAST_UPLOAD_BLOCK:
                             batch_window = max(MIN_FAST_UPLOAD_BLOCK, len(chunk) // 4)
                             continue
-                        use_receiver = False
                         for index in range(0, len(chunk), BLOCK):
                             self.append(temp, offset + position + index, chunk[index:index + BLOCK])
                     position += len(chunk)
@@ -554,15 +555,10 @@ class RemoteFiles:
         try:
             self.run('umask 077; [ ! -L "$HOME/.remote_bridge_tmp" ] && '
                      'mkdir -p -- "$HOME/.remote_bridge_tmp" && '
-                     'chmod 700 -- "$HOME/.remote_bridge_tmp" && mkdir -- ' + directory +
-                     ' && (set -C; : > ' + script + ')')
-            sentinel = ': rb_' + secrets.token_hex(8)
-            receiver = self.batch_receiver(script, sentinel)
-            for offset in range(0, len(payload), MIN_FAST_UPLOAD_BLOCK):
-                block = payload[offset:offset + MIN_FAST_UPLOAD_BLOCK]
-                if not self.append_batch(script, offset, block, False, receiver, sentinel):
-                    for index in range(0, len(block), BLOCK):
-                        self.append(script, offset + index, block[index:index + BLOCK])
+                     'chmod 700 -- "$HOME/.remote_bridge_tmp" && mkdir -- ' + directory)
+            self.run('umask 077; set -C; : > ' + script)
+            for offset in range(0, len(payload), BLOCK):
+                self.append(script, offset, payload[offset:offset + BLOCK])
             if self.sha256(script) != hashlib.sha256(payload).hexdigest():
                 raise RuntimeError('temporary script checksum mismatch')
             self.run('chmod +x -- ' + script)

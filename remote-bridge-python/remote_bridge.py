@@ -5,7 +5,6 @@
 PTY bytes are logged only when transfer tracing is enabled, after manual login.
 """
 import argparse
-import base64
 import codecs
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
@@ -43,7 +42,7 @@ PTY_REPLY_TIMEOUT = 15
 PTY_WRITE_BATCH_BYTES = 768
 CLEANUP_RECOVERY_TIMEOUT = 1.5
 DEFAULT_PTY_READER = 'incremental'
-VERSION = '1.9.2'
+VERSION = '1.9.3'
 FAST_PYWINPTY_VERSION = '3.1.2'
 LOG = logging.getLogger('remote_bridge')
 LOG.addHandler(logging.NullHandler())
@@ -436,20 +435,31 @@ def wrap_command(command, token):
                 token=token, command=shlex.quote(command))
 
 
-def packet_fragments(payload):
-    encoded = base64.b64encode(payload).decode('ascii')
-    # Leave room for the index, full SHA-256, reply nonce and Enter.
-    width = transfer.FRAGMENT_LINE_BYTES - 96
-    return [encoded[i:i + width] for i in range(0, len(encoded), width)]
+def packet_fragments(command):
+    # Encode shell control characters and backslashes for POSIX printf %b.
+    # Each fragment becomes a complete shell assignment, never a continuation.
+    # Reserve space for the assignment, nonce and acknowledgement command.
+    limit = transfer.FRAGMENT_LINE_BYTES - 52
+    piece = ''
+    for char in command:
+        if char == chr(92):
+            char = char * 2
+        elif not char.isascii() or ord(char) < 32 or ord(char) == 127:
+            char = ''.join(chr(92) + '{:04o}'.format(byte) for byte in char.encode('utf-8'))
+        if len(shlex.quote(piece + char)) > limit:
+            yield shlex.quote(piece)
+            piece = ''
+        piece += char
+    if piece:
+        yield shlex.quote(piece)
 
 
-def packed_command(token, with_input=False, block=None):
+def packed_command(token, with_input=False):
     # Split the delimiters and the nonce in the input so echoes cannot match.
     return ("(trap : INT;printf '\\n@%s@\\n' {token};"
-            "(trap - INT;{args}eval \"$(printf %s \"$_rbd\"|base64 -d)\"){stdin};"
+            "(trap - INT;eval \"$(printf %b \"$_rbd\")\"){stdin};"
             "printf '\\n@%s:%s__\\n' {token} \"$?\")\r").format(
-                token=token, args='' if block is None else 'set -- {:d};'.format(block),
-                stdin='' if with_input else '</dev/null')
+                token=token, stdin='' if with_input else '</dev/null')
 
 
 def ping(host, slot=None):
@@ -1049,50 +1059,37 @@ class SSHSession:
     def stage_packet(self, command, timeout):
         self._staged_packet = None
         self.command_phase = 'staging'
-        payload = command.encode('utf-8')
-        digest = hashlib.sha256(payload).hexdigest()
-        fragments = packet_fragments(payload)
+        digest = hashlib.sha256(command.encode('utf-8')).hexdigest()
+        fragments = list(packet_fragments(command))
+        step_timeout = PTY_WRITE_TIMEOUT + PTY_REPLY_TIMEOUT
         deadline = time.monotonic() + (timeout if timeout is not None else DEFAULT_TIMEOUT)
-        LOG.debug('packet_staging fragments=%d line_bytes=%d timeout=%s',
-                  len(fragments), transfer.FRAGMENT_LINE_BYTES, timeout)
-        nonce = secrets.token_hex(5)
-        # The fragment hash covers its index and data. Commit only on a
-        # match, and acknowledge an already committed index without appending.
-        setup = ("_f(){ h=$(printf %s:%s \"$1\" \"$3\"|sha256sum);h=${h%% *};[ \"$h\" = \"$2\" ]||h=-;"
-                 "[ \"$h\" = - ]||[ \"$1\" = \"$i\" ]||{ _rbd=$_rbd$3;i=$1;};"
-                 "printf '\\n@%s:%s@\\n' \"$4\" \"$h\";};i=;_rbd=;printf '\\n@%s!\\n' " + nonce)
-        self.packet_exchange(setup, re.compile('@' + nonce + '!\n'), time_left(deadline),
-                             'stage_setup', reply_timeout=PTY_REPLY_TIMEOUT)
-
-        for index, fragment in enumerate(fragments):
-            expected = hashlib.sha256('{}:{}'.format(index, fragment).encode('ascii')).hexdigest()
-            for attempt in range(1, transfer.FRAGMENT_ATTEMPTS + 1):
-                nonce = secrets.token_hex(5)
-                marker = re.compile('@' + nonce + r':([0-9a-f]{64}|-)@\n')
-                line = '_f {} {} {} {}'.format(index, expected, fragment, nonce)
+        LOG.debug('packet_staging fragments=%d line_bytes=%d timeout=%s ack_timeout=%s',
+                  len(fragments), transfer.FRAGMENT_LINE_BYTES, timeout, PTY_REPLY_TIMEOUT)
+        for attempt in range(transfer.FRAGMENT_ATTEMPTS):
+            nonce = secrets.token_hex(5)
+            for index, fragment in enumerate(['""'] + fragments):
+                suffix = nonce + str(index)
+                marker = re.compile('@' + suffix + '!')
+                prefix = '_rbd=' if index == 0 else '_rbd="$_rbd"'
+                line = prefix + fragment + ";printf '\\n@%s!\\n' " + suffix
                 try:
-                    match = self.packet_exchange(line, marker, time_left(deadline), 'stage_fragment',
-                                                 reply_timeout=PTY_REPLY_TIMEOUT)
-                except TimeoutError:
-                    if not self.alive() or attempt == transfer.FRAGMENT_ATTEMPTS:
-                        raise
-                    time_left(deadline)
-                    LOG.warning('packet_fragment_ack_missing index=%d attempt=%d', index, attempt)
-                else:
-                    if match.group(1) == expected:
-                        break
-                    LOG.warning('packet_fragment_hash_mismatch index=%d attempt=%d', index, attempt)
-            else:
-                raise RuntimeError('PTY command fragment {} failed SHA-256 verification'.format(index))
-
-        nonce = secrets.token_hex(5)
-        marker = re.compile('@' + nonce + r':([0-9a-f]{64})@\n')
-        line = 'h=$(printf %s "$_rbd"|base64 -d|sha256sum);printf "\\n@%s:%s@\\n" ' + nonce + ' "${h%% *}"'
-        match = self.packet_exchange(line, marker, time_left(deadline), 'stage_hash',
-                                     reply_timeout=PTY_REPLY_TIMEOUT)
-        if match.group(1) != digest:
-            raise RuntimeError('PTY command packet SHA-256 mismatch after fragment verification')
-        self._staged_packet = command
+                    self.packet_exchange(line, marker, time_left(deadline, step_timeout), 'stage_ack',
+                                         reply_timeout=PTY_REPLY_TIMEOUT)
+                except TimeoutError as exc:
+                    raise TimeoutError('PTY acknowledgement missing at fragment {}'.format(index)) from exc
+            marker = re.compile('@' + nonce + r':([0-9a-f]{64})@')
+            line = 'h=$(printf %b "$_rbd"|sha256sum);printf "\\n@%s:%s@\\n" ' + nonce + ' "${h%% *}"'
+            try:
+                match = self.packet_exchange(line, marker, time_left(deadline, step_timeout), 'stage_hash',
+                                             reply_timeout=PTY_REPLY_TIMEOUT)
+            except TimeoutError as exc:
+                raise TimeoutError('PTY packet checksum response missing') from exc
+            if match.group(1) == digest:
+                self._staged_packet = command
+                return
+            LOG.warning('packet_hash_mismatch attempt=%d command_bytes=%d fragments=%d',
+                        attempt + 1, len(command.encode('utf-8')), len(fragments))
+        raise RuntimeError('PTY command packet SHA-256 mismatch')
 
     def recover_packet_input(self, deadline=None):
         # No user command has been dispatched. Interrupt any incomplete shell
@@ -1118,7 +1115,7 @@ class SSHSession:
             self.recovering = False
 
     def _execute_locked(self, command, timeout, *, packed=False, input_lines=None, reuse_packet=False,
-                        input_offset=None, block=None, cleanup=False):
+                        input_offset=None, cleanup=False):
         if not self.ready or not self.alive():
             raise RuntimeError('SSH is disconnected or shell has not been prepared')
         token = secrets.token_hex(16)
@@ -1127,7 +1124,7 @@ class SSHSession:
         if packed:
             token = token[:16]
             begin, end = '@' + token + '@', '@' + token + ':'
-            wrapped = packed_command(token, with_input=input_lines is not None, block=block)
+            wrapped = packed_command(token, with_input=input_lines is not None)
         else:
             wrapped = wrap_command(command, token)
         self.capture_start(streaming=True)
@@ -1140,12 +1137,14 @@ class SSHSession:
         deadline = self.command_started + timeout if timeout else None
         dispatched = False
         try:
+            if packed and (not reuse_packet or self._staged_packet != command):
+                LOG.info('command_stage_started protocol=printf_b')
+                self.stage_packet(command, time_left(deadline))
+                LOG.info('command_stage_verified elapsed=%.3f', time.monotonic() - self.command_started)
+                self.command_phase = 'writing'
             LOG.info('command_write_started bytes=%d timeout=%s', self.command_input_bytes, timeout)
             if self.trace_pty and self.ever_prepared:
                 LOG.debug('pty_expected_frame framing=command begin=%s end=%s', begin, end)
-            if packed and (not reuse_packet or self._staged_packet != command):
-                self.stage_packet(command, time_left(deadline))
-                self.command_phase = 'writing'
             written = self.write_managed(wrapped, 'packed_command' if packed else 'command', deadline)
             dispatched = True
             LOG.info('command_write_returned units=%s', written if isinstance(written, int) else 'unknown')

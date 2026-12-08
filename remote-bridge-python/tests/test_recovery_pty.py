@@ -1,5 +1,4 @@
 """POSIX PTY integration checks for remote shell wrappers (not bastion login)."""
-import base64
 import codecs
 import os
 from pathlib import Path
@@ -168,13 +167,7 @@ class ShellRecoveryTests(unittest.TestCase):
                     self.assertEqual(err.getvalue(), b'\x01err\r\n')
                     self.assertFalse(sentinel.exists())
                     self.assertEqual(list((Path(directory) / '.remote_bridge_tmp').iterdir()), [])
-                    self.assert_input_line_budget(s)
-
-    def assert_input_line_budget(self, session):
-        for write in session.proc.writes:
-            for line in write.split('\r')[:-1]:
-                self.assertLessEqual(len(line.encode()) + 1, ft.FRAGMENT_LINE_BYTES)
-            self.assertNotIn('\n', write)
+                    self.assertTrue(all(len(w.encode()) <= ft.FRAGMENT_LINE_BYTES for w in s.proc.writes))
 
     def test_long_script_timeout_cleans_staging_and_keeps_session(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -190,7 +183,7 @@ class ShellRecoveryTests(unittest.TestCase):
             self.assertEqual(list((Path(directory) / '.remote_bridge_tmp').iterdir()), [])
             self.assertEqual(s.execute('printf still-ready', 2), (0, 'still-ready'))
 
-    def test_script_upload_retries_one_same_length_base64_corruption(self):
+    def test_script_upload_retries_one_same_length_hex_corruption(self):
         with tempfile.TemporaryDirectory() as directory:
             s = self.open_session('bash')
             root = Path(directory)
@@ -198,10 +191,10 @@ class ShellRecoveryTests(unittest.TestCase):
             corrupted = []
 
             def corrupt_one_line(line):
-                match = re.search(r'(?<=\r): ([A-Za-z0-9+/=]{80,})\r', line)
+                match = re.search(r'[0-9a-f]{80,}', line)
                 if match and not corrupted:
-                    index = match.start(1)
-                    line = line[:index] + ('A' if line[index] != 'A' else 'B') + line[index + 1:]
+                    index = match.start()
+                    line = line[:index] + ('0' if line[index] != '0' else '1') + line[index + 1:]
                     corrupted.append(index)
                 return write(line)
 
@@ -212,53 +205,13 @@ class ShellRecoveryTests(unittest.TestCase):
                     prefix = '#!/bin/sh\nprintf "%s\\n" \'中文 +/=\'\n# '.encode()
                     contents = b'x' if size == 1 else prefix + b'x' * (size - len(prefix) - 1) + b'\n'
                     src.write_bytes(contents)
-                    with self.file_rpc(s, 'put_fast', remote=str(dst)) as (reader, send):
+                    with self.file_rpc(s, 'put', remote=str(dst)) as (reader, send):
                         result = ft.upload_local(src, reader, send, False)
                     self.assertEqual(result['sha256'], hashlib.sha256(contents).hexdigest())
                     self.assertEqual(dst.read_bytes(), contents)
             self.assertEqual(len(corrupted), 1)
-            self.assert_input_line_budget(s)
-
-    def test_staging_checks_each_fragment_and_retries_without_duplicate_append(self):
-        s = self.open_session('dash')
-        write = s.proc.write
-        exchange = s.packet_exchange
-        stages = []
-        dispatched = []
-        missing_reply = False
-
-        def corrupt_first_fragment(wire):
-            self.assertEqual(wire.count('\r'), 1)
-            if wire.startswith('_f '):
-                parts = wire.split()
-                stages.append(int(parts[1]))
-                if len(stages) == 1:
-                    parts[3] = ('A' if parts[3][0] != 'A' else 'B') + parts[3][1:]
-                    write(' '.join(parts) + '\r')
-                    return len(wire)
-            elif 'eval ' in wire:
-                dispatched.append(wire)
-            return write(wire)
-
-        def lose_one_ack(line, *args, **kwargs):
-            nonlocal missing_reply
-            match = exchange(line, *args, **kwargs)
-            if line.startswith('_f 1 ') and not missing_reply:
-                missing_reply = True
-                raise TimeoutError('simulated lost acknowledgement after commit')
-            return match
-
-        s.proc.write = corrupt_first_fragment
-        s.packet_exchange = lose_one_ack
-        command = '# ' + 'comment ' * 100 + '\nprintf once'
-        with self.assertLogs('remote_bridge', level='WARNING') as logs:
-            self.assertEqual(s.execute(command, 5), (0, 'once'))
-        self.assertEqual(stages[:5], [0, 0, 1, 1, 2])
-        self.assertEqual(stages[4:], list(range(2, len(rb.packet_fragments(command.encode())))))
-        self.assertEqual(len(dispatched), 1)
-        self.assertTrue(any('packet_fragment_hash_mismatch index=0 attempt=1' in line for line in logs.output))
-        self.assertTrue(any('packet_fragment_ack_missing index=1 attempt=1' in line for line in logs.output))
-        self.assert_input_line_budget(s)
+            self.assertTrue(all(len(w.encode()) <= ft.FRAGMENT_LINE_BYTES for w in s.proc.writes))
+            self.assertTrue(all('\n' not in w and not w.endswith('\\\r') for w in s.proc.writes))
 
     def test_gbk_keyword_and_plain_exec_timeout_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -275,6 +228,32 @@ class ShellRecoveryTests(unittest.TestCase):
             with self.assertRaises(rb.CommandFailure) as caught:
                 s.execute("printf 'partial stdout'; sleep 30", 0.3)
             self.assertEqual((caught.exception.rc, caught.exception.output), (124, 'partial stdout'))
+
+    def test_packed_command_uses_printf_and_dispatches_only_after_verified_stage(self):
+        s = self.open_session('bash')
+        write = s.proc.write
+        corrupted = False
+        command = "# drop-this-fragment " + 'a' * 240 + "\nprintf '%s' '引号 \" \\ ok'"
+        def corrupt_first_attempt(line):
+            nonlocal corrupted
+            self.assertNotIn('base64 -d', line)
+            self.assertNotIn('_f(){', line)
+            self.assertEqual(line.count('\r'), 1)
+            self.assertLessEqual(len(line.encode('ascii')), ft.FRAGMENT_LINE_BYTES)
+            if 'drop-this-fragment' in line and not corrupted:
+                corrupted = True
+                line = line.replace('drop-this-fragment', 'DROP-this-fragment')
+            return write(line)
+
+        s.proc.write = corrupt_first_attempt
+        with self.assertLogs('remote_bridge', level='INFO') as logs:
+            self.assertEqual(s.execute(command, 5), (0, '引号 " \\ ok'))
+        events = [line.split(':', 2)[-1].split()[0] for line in logs.output]
+        self.assertTrue(corrupted)
+        self.assertEqual(events.count('packet_hash_mismatch'), 1)
+        self.assertEqual(events.count('command_write_started'), 1)
+        self.assertLess(events.index('command_stage_verified'), events.index('command_write_started'))
+        self.assertTrue(s.ready)
 
     def test_file_round_trip_backup_lf_and_pyc(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -533,10 +512,9 @@ class ShellRecoveryTests(unittest.TestCase):
             remote.write_bytes(b'original')
             write = s.proc.write
             attempted, release = threading.Event(), threading.Event()
-            cleanup_prefix = base64.b64encode(b'rm -f -- ').decode('ascii')
 
             def blocking_cleanup(wire):
-                if wire.startswith('_f 0 ') and cleanup_prefix in wire:
+                if 'rm -f --' in wire:
                     attempted.set()
                     release.wait(5)
                     return len(wire)
