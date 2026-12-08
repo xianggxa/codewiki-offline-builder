@@ -348,15 +348,15 @@ def benchmark_pty_write(pty_class):
                 digest = hashlib.sha256(payload.encode('ascii')).hexdigest()
                 marker = re.compile('@' + token + r':([0-9a-f]{64})@')
                 session.capture_start()
-                started = time.monotonic()
+                started = time.perf_counter()
                 session.write_managed(payload + '\r', 'benchmark', deadline)
-                written = time.monotonic()
+                written = time.perf_counter()
                 match = session.wait_for(lambda data: marker.search(plain_command_output(data)),
                                          time_left(deadline, PTY_REPLY_TIMEOUT))
                 if match.group(1) != digest:
                     raise RuntimeError('local PTY input checksum mismatch at {} bytes'.format(size))
                 write_ms.append((written - started) * 1000)
-                reply_ms.append((time.monotonic() - written) * 1000)
+                reply_ms.append((time.perf_counter() - written) * 1000)
             print('Local PTY write: {} bytes incl. Enter, {}/{} verified, '
                   'write avg/max {:.1f}/{:.1f} ms, reply avg/max {:.1f}/{:.1f} ms'.format(
                       size, len(write_ms), 5, sum(write_ms) / 5, max(write_ms),
@@ -568,7 +568,7 @@ class SSHSession:
             if job is None or self.write_stalled:
                 return
             text, framing, offset, wire_offset, response, done = job
-            started = time.monotonic()
+            started = time.perf_counter()
             accepted = 0
             try:
                 wire = text.encode('ascii')
@@ -590,7 +590,7 @@ class SSHSession:
             except Exception as exc:
                 response.append(exc)
             finally:
-                elapsed_ms = (time.monotonic() - started) * 1000
+                elapsed_ms = (time.perf_counter() - started) * 1000
                 if offset is not None:
                     LOG.debug('data_write offset=%d wire_offset=%d bytes=%d accepted=%d elapsed_ms=%.1f',
                               offset, wire_offset, len(text), accepted, elapsed_ms)
@@ -1031,14 +1031,14 @@ class SSHSession:
         try:
             if self.trace_pty and self.ever_prepared:
                 LOG.debug('pty_expected_frame framing=%s pattern=%s', framing, response.pattern)
-            started = time.monotonic()
+            started = time.perf_counter()
             self.write_managed(command + '\r', framing, deadline)
-            written = time.monotonic()
+            written = time.perf_counter()
             match = self.wait_for(lambda data: response.search(plain_command_output(data)),
                                   time_left(deadline, reply_timeout))
             LOG.debug('packet_reply framing=%s bytes=%d write_ms=%.1f reply_ms=%.1f',
                       framing, len(command) + 1, (written - started) * 1000,
-                      (time.monotonic() - written) * 1000)
+                      (time.perf_counter() - written) * 1000)
             return match
         except Exception:
             self.trace_failure(framing)
