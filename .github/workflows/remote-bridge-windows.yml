@@ -33,12 +33,14 @@ jobs:
           $python = (Get-Command python).Source
           & $python build_windows.py --build-python $python --offline --require-fast-pty
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & dist/remote-bridge-opencode/remote-bridge/remote-bridge.exe doctor --pty-write-benchmark
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $package = Get-Item -LiteralPath dist/remote-bridge-opencode-onedir.zip
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $package.FullName).Hash.ToLowerInvariant()
           "$hash  $($package.Name)" | Set-Content -Encoding ascii -LiteralPath "$($package.FullName).sha256"
       - uses: actions/upload-artifact@v7
         with:
-          name: remote-bridge-1.9.1-windows-x64
+          name: remote-bridge-1.9.2-windows-x64
           path: |
             remote-bridge-python/dist/remote-bridge-opencode-onedir.zip
             remote-bridge-python/dist/remote-bridge-opencode-onedir.zip.sha256

@@ -40,10 +40,10 @@ RECOVERY_INTERRUPT_TIMEOUT = 3
 RECOVERY_PROBE_TIMEOUT = 3
 PTY_WRITE_TIMEOUT = 20
 PTY_REPLY_TIMEOUT = 15
-PTY_WRITE_BATCH_BYTES = 16 * 1024
+PTY_WRITE_BATCH_BYTES = 768
 CLEANUP_RECOVERY_TIMEOUT = 1.5
 DEFAULT_PTY_READER = 'incremental'
-VERSION = '1.9.1'
+VERSION = '1.9.2'
 FAST_PYWINPTY_VERSION = '3.1.2'
 LOG = logging.getLogger('remote_bridge')
 LOG.addHandler(logging.NullHandler())
@@ -315,6 +315,56 @@ def benchmark_pty(pty_class):
         size, elapsed, size / max(elapsed, 1e-9) / 1024))
 
 
+def pty_write_probe(token):
+    print('@' + token + ':ready@', flush=True)
+    for line in sys.stdin.buffer:
+        payload = line.rstrip(b'\r\n')
+        print('@{}:{}@'.format(token, hashlib.sha256(payload).hexdigest()), flush=True)
+    return 0
+
+
+def benchmark_pty_write(pty_class):
+    """Measure native input and verified child reply separately, without SSH."""
+    token = secrets.token_hex(12)
+    child = [sys.executable]
+    if not getattr(sys, 'frozen', False):
+        child.extend(['-u', str(Path(__file__).resolve())])
+    child.extend(['_pty_write_probe', token])
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1')
+    session = SSHSession('local-write-benchmark', keepalive=0)
+    session.proc = pty_class.spawn(child, env=env, dimensions=(40, 240))
+    session.running = session.raw_pty_reader = True
+    session.capture_start()
+    threading.Thread(target=session._reader_loop, daemon=True).start()
+    deadline = time.monotonic() + 120
+    try:
+        ready = '@' + token + ':ready@'
+        session.wait_for(lambda data: True if ready in plain_command_output(data) else None, time_left(deadline))
+        for size in (64, 143, 200):
+            write_ms = []
+            reply_ms = []
+            for sample in range(5):
+                payload = (secrets.token_hex(12) + str(sample)).ljust(size - 1, 'x')
+                digest = hashlib.sha256(payload.encode('ascii')).hexdigest()
+                marker = re.compile('@' + token + r':([0-9a-f]{64})@')
+                session.capture_start()
+                started = time.monotonic()
+                session.write_managed(payload + '\r', 'benchmark', deadline)
+                written = time.monotonic()
+                match = session.wait_for(lambda data: marker.search(plain_command_output(data)),
+                                         time_left(deadline, PTY_REPLY_TIMEOUT))
+                if match.group(1) != digest:
+                    raise RuntimeError('local PTY input checksum mismatch at {} bytes'.format(size))
+                write_ms.append((written - started) * 1000)
+                reply_ms.append((time.monotonic() - written) * 1000)
+            print('Local PTY write: {} bytes incl. Enter, {}/{} verified, '
+                  'write avg/max {:.1f}/{:.1f} ms, reply avg/max {:.1f}/{:.1f} ms'.format(
+                      size, len(write_ms), 5, sum(write_ms) / 5, max(write_ms),
+                      sum(reply_ms) / 5, max(reply_ms)))
+    finally:
+        session.close()
+
+
 def recv_line(sock, chunk_size=1):
     data = bytearray()
     while True:
@@ -387,11 +437,10 @@ def wrap_command(command, token):
 
 
 def packet_fragments(payload):
-    # Base64 keeps the command out of the shell grammar during staging.
     encoded = base64.b64encode(payload).decode('ascii')
-    prefix = '_rbd=${_rbd}'
-    width = transfer.FRAGMENT_LINE_BYTES - len(prefix) - 1
-    return [prefix + encoded[i:i + width] for i in range(0, len(encoded), width)]
+    # Leave room for the index, full SHA-256, reply nonce and Enter.
+    width = transfer.FRAGMENT_LINE_BYTES - 96
+    return [encoded[i:i + width] for i in range(0, len(encoded), width)]
 
 
 def packed_command(token, with_input=False, block=None):
@@ -974,7 +1023,7 @@ class SSHSession:
                 self.recovery_failures += 1
                 LOG.warning('shell_recovery_unconfirmed; manual inspection required')
 
-    def packet_exchange(self, command, response, timeout, framing):
+    def packet_exchange(self, command, response, timeout, framing, *, reply_timeout=None):
         if len(command.encode('ascii')) + 1 > transfer.FRAGMENT_LINE_BYTES:
             raise ValueError('control line exceeds PTY input budget')
         self.capture_start()
@@ -982,8 +1031,15 @@ class SSHSession:
         try:
             if self.trace_pty and self.ever_prepared:
                 LOG.debug('pty_expected_frame framing=%s pattern=%s', framing, response.pattern)
+            started = time.monotonic()
             self.write_managed(command + '\r', framing, deadline)
-            return self.wait_for(lambda data: response.search(plain_command_output(data)), time_left(deadline))
+            written = time.monotonic()
+            match = self.wait_for(lambda data: response.search(plain_command_output(data)),
+                                  time_left(deadline, reply_timeout))
+            LOG.debug('packet_reply framing=%s bytes=%d write_ms=%.1f reply_ms=%.1f',
+                      framing, len(command) + 1, (written - started) * 1000,
+                      (time.monotonic() - written) * 1000)
+            return match
         except Exception:
             self.trace_failure(framing)
             raise
@@ -996,32 +1052,47 @@ class SSHSession:
         payload = command.encode('utf-8')
         digest = hashlib.sha256(payload).hexdigest()
         fragments = packet_fragments(payload)
-        deadline = time.monotonic() + (timeout if timeout is not None else 45)
+        deadline = time.monotonic() + (timeout if timeout is not None else DEFAULT_TIMEOUT)
         LOG.debug('packet_staging fragments=%d line_bytes=%d timeout=%s',
                   len(fragments), transfer.FRAGMENT_LINE_BYTES, timeout)
-        for attempt in range(transfer.FRAGMENT_ATTEMPTS):
-            nonce = secrets.token_hex(5)
-            marker = re.compile('@' + nonce + r':([0-9a-f]{64})@')
-            line = 'h=$(printf %s "$_rbd"|base64 -d|sha256sum);printf "\\n@%s:%s@\\n" ' + nonce + ' "${h%% *}"'
-            self.capture_start()
-            try:
-                started = time.monotonic()
-                sent = self.write_data(['_rbd=', *fragments, line], None, deadline, framing='stage_batch')
-                written = time.monotonic()
-                match = self.wait_for(lambda data: marker.search(plain_command_output(data)),
-                                      time_left(deadline, PTY_REPLY_TIMEOUT))
-                LOG.debug('packet_checksum_reply attempt=%d bytes=%d write_ms=%.1f reply_ms=%.1f',
-                          attempt + 1, sent, (written - started) * 1000, (time.monotonic() - written) * 1000)
-            except TimeoutError as exc:
-                self.trace_failure('stage_batch')
-                raise TimeoutError('PTY packet checksum response missing') from exc
-            finally:
-                self.capture_start(streaming=True)
-            if match.group(1) == digest:
-                self._staged_packet = command
-                return
-            LOG.warning('packet_hash_mismatch attempt=%d', attempt + 1)
-        raise RuntimeError('PTY command packet SHA-256 mismatch')
+        nonce = secrets.token_hex(5)
+        # The fragment hash covers its index and data. Commit only on a
+        # match, and acknowledge an already committed index without appending.
+        setup = ("_f(){ h=$(printf %s:%s \"$1\" \"$3\"|sha256sum);h=${h%% *};[ \"$h\" = \"$2\" ]||h=-;"
+                 "[ \"$h\" = - ]||[ \"$1\" = \"$i\" ]||{ _rbd=$_rbd$3;i=$1;};"
+                 "printf '\\n@%s:%s@\\n' \"$4\" \"$h\";};i=;_rbd=;printf '\\n@%s!\\n' " + nonce)
+        self.packet_exchange(setup, re.compile('@' + nonce + '!\n'), time_left(deadline),
+                             'stage_setup', reply_timeout=PTY_REPLY_TIMEOUT)
+
+        for index, fragment in enumerate(fragments):
+            expected = hashlib.sha256('{}:{}'.format(index, fragment).encode('ascii')).hexdigest()
+            for attempt in range(1, transfer.FRAGMENT_ATTEMPTS + 1):
+                nonce = secrets.token_hex(5)
+                marker = re.compile('@' + nonce + r':([0-9a-f]{64}|-)@\n')
+                line = '_f {} {} {} {}'.format(index, expected, fragment, nonce)
+                try:
+                    match = self.packet_exchange(line, marker, time_left(deadline), 'stage_fragment',
+                                                 reply_timeout=PTY_REPLY_TIMEOUT)
+                except TimeoutError:
+                    if not self.alive() or attempt == transfer.FRAGMENT_ATTEMPTS:
+                        raise
+                    time_left(deadline)
+                    LOG.warning('packet_fragment_ack_missing index=%d attempt=%d', index, attempt)
+                else:
+                    if match.group(1) == expected:
+                        break
+                    LOG.warning('packet_fragment_hash_mismatch index=%d attempt=%d', index, attempt)
+            else:
+                raise RuntimeError('PTY command fragment {} failed SHA-256 verification'.format(index))
+
+        nonce = secrets.token_hex(5)
+        marker = re.compile('@' + nonce + r':([0-9a-f]{64})@\n')
+        line = 'h=$(printf %s "$_rbd"|base64 -d|sha256sum);printf "\\n@%s:%s@\\n" ' + nonce + ' "${h%% *}"'
+        match = self.packet_exchange(line, marker, time_left(deadline), 'stage_hash',
+                                     reply_timeout=PTY_REPLY_TIMEOUT)
+        if match.group(1) != digest:
+            raise RuntimeError('PTY command packet SHA-256 mismatch after fragment verification')
+        self._staged_packet = command
 
     def recover_packet_input(self, deadline=None):
         # No user command has been dispatched. Interrupt any incomplete shell
@@ -1673,6 +1744,9 @@ def build_parser():
                         help='require pywinpty ' + FAST_PYWINPTY_VERSION)
     doctor.add_argument('--pty-benchmark', action='store_true',
                         help='measure and verify a local 2 MiB PTY read without SSH')
+    doctor.add_argument('--pty-write-benchmark', action='store_true',
+                        help='verify short local PTY writes and time native writes and replies separately')
+    sub.add_parser('_pty_write_probe', help=argparse.SUPPRESS).add_argument('token')
     config = sub.add_parser('config', help='set or show defaults for this Windows user')
     path_options = config.add_mutually_exclusive_group()
     path_options.add_argument('--git-bash', type=Path,
@@ -1740,6 +1814,8 @@ def main():
         return 2
     if hasattr(sys.stdout, 'reconfigure') and not sys.stdout.isatty():
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    if args.op == '_pty_write_probe':
+        return pty_write_probe(args.token)
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     try:
         if args.op == 'config':
@@ -1758,6 +1834,8 @@ def main():
                 return 1
             if args.pty_benchmark:
                 benchmark_pty(winpty.PtyProcess)
+            if args.pty_write_benchmark:
+                benchmark_pty_write(winpty.PtyProcess)
             return 0
         if args.op == '_serve':
             with claim_session(args.host, args.slot):

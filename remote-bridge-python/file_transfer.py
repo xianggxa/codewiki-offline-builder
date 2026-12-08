@@ -27,10 +27,10 @@ FRAGMENT_DATA_BYTES = 64
 FRAGMENT_ATTEMPTS = 3
 DOWNLOAD_BLOCK = 8 * 1024
 FAST_DOWNLOAD_BLOCK = 32 * 1024
-DOWNLOAD_STEP_TIMEOUT = 45
+DOWNLOAD_STEP_TIMEOUT = 180
 TRANSFER_IDLE_TIMEOUT = 25
-FILE_RPC_IDLE_TIMEOUT = 120
-UPLOAD_BLOCK_TIMEOUT = 45
+FILE_RPC_IDLE_TIMEOUT = 240
+UPLOAD_BLOCK_TIMEOUT = 180
 CLEANUP_TIMEOUT = 25
 LOG = logging.getLogger('remote_bridge')
 DIGEST = re.compile(r'[0-9a-f]{32}')
@@ -490,7 +490,7 @@ class RemoteFiles:
             compress = self.fast and self.run('command -v gzip >/dev/null', check=False)[0] == 0
             sentinel = ': rb_' + secrets.token_hex(8)
             receiver = self.batch_receiver(temp, sentinel)
-            use_receiver = True
+            use_receiver = self.fast
             send(dict(ready=True, max_block=max_block) if self.fast else dict(ready=True))
             offset = 0
             digest = md5()

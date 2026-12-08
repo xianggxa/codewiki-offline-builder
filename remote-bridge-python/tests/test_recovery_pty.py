@@ -212,38 +212,52 @@ class ShellRecoveryTests(unittest.TestCase):
                     prefix = '#!/bin/sh\nprintf "%s\\n" \'中文 +/=\'\n# '.encode()
                     contents = b'x' if size == 1 else prefix + b'x' * (size - len(prefix) - 1) + b'\n'
                     src.write_bytes(contents)
-                    with self.file_rpc(s, 'put', remote=str(dst)) as (reader, send):
+                    with self.file_rpc(s, 'put_fast', remote=str(dst)) as (reader, send):
                         result = ft.upload_local(src, reader, send, False)
                     self.assertEqual(result['sha256'], hashlib.sha256(contents).hexdigest())
                     self.assertEqual(dst.read_bytes(), contents)
             self.assertEqual(len(corrupted), 1)
             self.assert_input_line_budget(s)
 
-    def test_staging_batches_lines_and_retries_only_before_command_dispatch(self):
+    def test_staging_checks_each_fragment_and_retries_without_duplicate_append(self):
         s = self.open_session('dash')
         write = s.proc.write
+        exchange = s.packet_exchange
         stages = []
         dispatched = []
+        missing_reply = False
 
-        def corrupt_one_stage(wire):
-            if wire.startswith('_rbd=\r'):
-                stages.append(wire)
+        def corrupt_first_fragment(wire):
+            self.assertEqual(wire.count('\r'), 1)
+            if wire.startswith('_f '):
+                parts = wire.split()
+                stages.append(int(parts[1]))
                 if len(stages) == 1:
-                    wire = re.sub(r'(?<=\r)_rbd=\$\{_rbd\}[A-Za-z0-9+/=]+\r', '', wire, count=1)
-                    write(wire)
-                    return len(stages[-1])
+                    parts[3] = ('A' if parts[3][0] != 'A' else 'B') + parts[3][1:]
+                    write(' '.join(parts) + '\r')
+                    return len(wire)
             elif 'eval ' in wire:
                 dispatched.append(wire)
             return write(wire)
 
-        s.proc.write = corrupt_one_stage
+        def lose_one_ack(line, *args, **kwargs):
+            nonlocal missing_reply
+            match = exchange(line, *args, **kwargs)
+            if line.startswith('_f 1 ') and not missing_reply:
+                missing_reply = True
+                raise TimeoutError('simulated lost acknowledgement after commit')
+            return match
+
+        s.proc.write = corrupt_first_fragment
+        s.packet_exchange = lose_one_ack
         command = '# ' + 'comment ' * 100 + '\nprintf once'
         with self.assertLogs('remote_bridge', level='WARNING') as logs:
             self.assertEqual(s.execute(command, 5), (0, 'once'))
-        self.assertEqual(len(stages), 2)
-        self.assertGreater(stages[0].count('\r'), 5)
+        self.assertEqual(stages[:5], [0, 0, 1, 1, 2])
+        self.assertEqual(stages[4:], list(range(2, len(rb.packet_fragments(command.encode())))))
         self.assertEqual(len(dispatched), 1)
-        self.assertTrue(any('packet_hash_mismatch attempt=1' in line for line in logs.output))
+        self.assertTrue(any('packet_fragment_hash_mismatch index=0 attempt=1' in line for line in logs.output))
+        self.assertTrue(any('packet_fragment_ack_missing index=1 attempt=1' in line for line in logs.output))
         self.assert_input_line_budget(s)
 
     def test_gbk_keyword_and_plain_exec_timeout_output(self):
@@ -354,7 +368,7 @@ class ShellRecoveryTests(unittest.TestCase):
             self.assertLess(totals['fast'][1], totals['standard'][1])
             receivers = [call.args[0] for call in s.stage_packet.call_args_list
                          if 'read -r tag off end n digest method extra' in call.args[0]]
-            self.assertEqual(len(receivers), 2)
+            self.assertEqual(len(receivers), 1)
             self.assertEqual(s.last_file_operation['transport'], 'fast')
             self.assertFalse(s.last_file_operation['fallback'])
             self.assertEqual(s.execute('printf ok', 2), (0, 'ok'))
@@ -519,10 +533,10 @@ class ShellRecoveryTests(unittest.TestCase):
             remote.write_bytes(b'original')
             write = s.proc.write
             attempted, release = threading.Event(), threading.Event()
-            cleanup_prefix = '_rbd=${_rbd}' + base64.b64encode(b'rm -f -- ').decode('ascii')
+            cleanup_prefix = base64.b64encode(b'rm -f -- ').decode('ascii')
 
             def blocking_cleanup(wire):
-                if cleanup_prefix in wire:
+                if wire.startswith('_f 0 ') and cleanup_prefix in wire:
                     attempted.set()
                     release.wait(5)
                     return len(wire)
