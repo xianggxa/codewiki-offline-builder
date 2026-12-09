@@ -397,7 +397,7 @@ class RemoteFiles:
         cleanup_part = 'rm -f -- {} {}.bak'.format(part, part)
         reserve_part = '(umask 077; set -C; : > {})'.format(part)
         def decode_command(tool):
-            return '{} -d {}/b > {}'.format(tool, scratch, part)
+            return '{} -d < {}/b > {}'.format(tool, scratch, part)
         decompress_limit = 'gzip -dc -- {}/z > {}'.format(scratch, part)
         commands = [commit, cleanup_part, reserve_part, decode_command('command base64'),
                     decompress_limit]
@@ -471,7 +471,7 @@ class RemoteFiles:
                     created = False
                     raise RuntimeError('unable to reserve remote upload destination temporary file (exit {})'.format(rc))
                 if compressed:
-                    decode_gzip = '{} -d {} > {}/z'.format(tool, encoded_file, scratch)
+                    decode_gzip = '{} -d < {} > {}/z'.format(tool, encoded_file, scratch)
                     combined = decode_gzip + ' && ' + decompress_limit
                     if needs_script(combined):
                         self.run_short(decode_gzip, timeout=timeout)
