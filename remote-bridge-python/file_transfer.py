@@ -396,9 +396,11 @@ class RemoteFiles:
         cache_path = remote_path(parent + '__pycache__/' + (name[:-3] if name.endswith('.py') else name)) + '.*.pyc'
         cleanup_part = 'rm -f -- {} {}.bak'.format(part, part)
         reserve_part = '(umask 077; set -C; : > {})'.format(part)
-        decode_limit = 'command base64 -d {}/b > {}'.format(scratch, part)
+        def decode_command(tool):
+            return '{} -d {}/b > {}'.format(tool, scratch, part)
         decompress_limit = 'gzip -dc -- {}/z > {}'.format(scratch, part)
-        commands = [commit, cleanup_part, reserve_part, decode_limit, decompress_limit]
+        commands = [commit, cleanup_part, reserve_part, decode_command('command base64'),
+                    decompress_limit]
         if backup:
             commands.extend([backup_copy, backup_commit, 'test -e {} || test -L {}'.format(path, path)])
         if clear_pyc:
@@ -469,13 +471,17 @@ class RemoteFiles:
                     created = False
                     raise RuntimeError('unable to reserve remote upload destination temporary file (exit {})'.format(rc))
                 if compressed:
-                    self.run_short('{} -d {} > {}/z'.format(tool, encoded_file, scratch), timeout=timeout)
-                    self.run_short(decompress_limit, timeout=timeout)
+                    decode_gzip = '{} -d {} > {}/z'.format(tool, encoded_file, scratch)
+                    combined = decode_gzip + ' && ' + decompress_limit
+                    if needs_script(combined):
+                        self.run_short(decode_gzip, timeout=timeout)
+                        self.run_short(decompress_limit, timeout=timeout)
+                    else:
+                        self.run_short(combined, timeout=timeout)
                 else:
-                    self.run_short(decode_limit.replace('command base64', tool), timeout=timeout)
+                    self.run_short(decode_command(tool), timeout=timeout)
                 if self.size_and_sha256(part, timeout) != (offset, sha256.hexdigest()):
                     raise RuntimeError('uploaded file size or SHA-256 verification failed')
-                self.run_short('chmod {} -- {}'.format(mode, part))
                 if backup:
                     exists = self.run_short('test -e {} || test -L {}'.format(path, path), check=False)[0]
                     if exists == 0:
@@ -483,7 +489,13 @@ class RemoteFiles:
                         self.run_short(backup_commit)
                     elif exists != 1:
                         raise RuntimeError('unable to check existing remote file for backup')
-                self.run_short(commit)
+                chmod = 'chmod {} -- {}'.format(mode, part)
+                combined = chmod + ' && ' + commit
+                if needs_script(combined):
+                    self.run_short(chmod)
+                    self.run_short(commit)
+                else:
+                    self.run_short(combined)
                 created = False
                 if clear_pyc:
                     try:

@@ -361,7 +361,7 @@ class ShellRecoveryTests(unittest.TestCase):
                             source.write_bytes(data)
                             with self.file_rpc(s, 'put' + transport, remote=str(remote)) as (reader, send):
                                 result = ft.upload_local(source, reader, send, False)
-                            self.assertEqual(any(c.startswith('gzip -dc ') for c in lines), compressed)
+                            self.assertEqual(any('gzip -dc ' in c for c in lines), compressed)
                             self.assertEqual(result['sha256'], hashlib.sha256(data).hexdigest())
                             self.assertEqual(remote.read_bytes(), data)
                             with self.file_rpc(s, 'get' + transport, remote=str(remote)) as (reader, _):
