@@ -42,8 +42,9 @@ PTY_REPLY_TIMEOUT = 15
 PTY_WRITE_BATCH_BYTES = 768
 CLEANUP_RECOVERY_TIMEOUT = 1.5
 DEFAULT_PTY_READER = 'incremental'
-VERSION = '1.9.4'
+VERSION = '1.9.5'
 FAST_PYWINPTY_VERSION = '3.1.2'
+FILE_TRANSFER_OPS = ('transfer', 'put', 'get', 'put_fast', 'get_fast')
 LOG = logging.getLogger('remote_bridge')
 LOG.addHandler(logging.NullHandler())
 
@@ -215,6 +216,29 @@ def session_states():
 def list_sessions():
     for host, slot, _ in session_states():
         yield host, slot
+
+
+def copy_endpoint(value):
+    # Windows absolute and drive-relative paths both use a one-letter drive.
+    if re.match(r'^[A-Za-z]:', value):
+        return None
+    match = re.fullmatch(r'([A-Za-z0-9_][A-Za-z0-9_.@-]*|\[[^\[\]/\\]+\])(?:#([^:/\\]*))?:(.*)',
+                         value, flags=re.DOTALL)
+    if not match:
+        return None
+    selector, slot, path = match.groups()
+    return selector.strip('[]'), slot_name(slot) if slot is not None else None, path
+
+
+def copy_session(selector, slot):
+    if slot is not None:
+        return selector, slot
+    matches = {(host, name) for host, name in list_sessions() if host == selector or name == selector}
+    if (selector, None) in matches and all(host == selector for host, _ in matches):
+        return selector, None
+    if len(matches) > 1:
+        raise ValueError('multiple sessions match {!r}; use HOST#SLOT:/path or --slot'.format(selector))
+    return next(iter(matches), (selector, None))
 
 
 class TerminalControlFilter:
@@ -416,7 +440,7 @@ def stream_request(host, op, timeout, *, slot=None, **kwargs):
     if not state or not state.get('port') or not state.get('token'):
         raise RuntimeError(session_label(host, slot) + ': bridge is not running')
     with socket.create_connection(('127.0.0.1', state['port']), timeout=5) as sock:
-        if op in ('put', 'put_fast', 'get', 'get_fast'):
+        if op in FILE_TRANSFER_OPS:
             # Also bound the separate CLI process if native code stalls the daemon.
             wait = transfer.FILE_RPC_IDLE_TIMEOUT
         else:
@@ -1357,7 +1381,7 @@ class BridgeServer:
                     conn.settimeout(120)
                     rc, output = self.session.execute(command, timeout)
                     send_json(conn, dict(ok=True, rc=rc, output=output))
-                elif op in ('exec_argv', 'exec_script', 'put', 'get', 'put_fast', 'get_fast'):
+                elif op in FILE_TRANSFER_OPS or op in ('exec_argv', 'exec_script'):
                     self.handle_file_operation(conn, op, req)
                 elif op == 'stop':
                     send_json(conn, dict(ok=True))
@@ -1377,7 +1401,11 @@ class BridgeServer:
         session = self.session
         fast = op in ('put_fast', 'get_fast') or (
             op in ('put', 'get') and req.get('prefer_fast') is True)
-        if op in ('put_fast', 'get_fast'):
+        if op == 'transfer':
+            op = req.get('direction')
+            if op not in ('put', 'get'):
+                raise ValueError('invalid transfer direction')
+        elif op in ('put_fast', 'get_fast'):
             op = op[:-5]
         if session.read_only and op != 'get':
             raise PolicyDenied('read-only policy: operation requires writing remote temporary files')
@@ -1390,9 +1418,6 @@ class BridgeServer:
             raise ValueError('invalid timeout')
         if op in ('put', 'get'):
             path = transfer.remote_path(req.get('remote'))
-            client_block = req.get('max_upload_block', transfer.MIN_FAST_UPLOAD_BLOCK)
-            if op == 'put' and (type(client_block) is not int or client_block <= 0):
-                raise ValueError('invalid client upload block size')
         else:
             command = transfer.parse_argv(req.get('argv')) if op == 'exec_argv' else req.get('command')
             if not isinstance(command, str) or not command or '\0' in command:
@@ -1408,18 +1433,16 @@ class BridgeServer:
             session.file_operation_timeout = timeout
             LOG.info('file_operation_started op=%s timeout=%s', op, timeout)
             terminal = dict(op=op, state='failed', rc=255)
-            if fast:
-                terminal.update(transport='fast', fallback=False)
+            if op in ('put', 'get'):
+                terminal.update(transport='fast' if fast else 'auto', fallback=False)
             try:
-                if op == 'put':
-                    key = hashlib.sha256(path.encode('utf-8')).hexdigest()
-                    journal = session_dir(self.slot) / 'upload-recovery' / host_key(self.host) / key
-                    result = files.put(req['remote'], reader, send, req.get('mode', '0644'),
-                                       req.get('backup') is True, req.get('clear_pyc') is True,
-                                       journal=journal, client_block=client_block,
-                                       progress=req.get('upload_progress') is True)
-                elif op == 'get':
-                    result = files.download(path, send)
+                if op in ('put', 'get'):
+                    journal = None
+                    if op == 'put':
+                        key = hashlib.sha256(path.encode('utf-8')).hexdigest()
+                        journal = session_dir(self.slot) / 'upload-recovery' / host_key(self.host) / key
+                    result = files.transfer(op, req, reader, send, journal=journal)
+                    terminal.update(retries=result['retries'], fallback=result['retries'] > 0)
                 else:
                     encoding = req.get('encoding', 'utf-8') if op == 'exec_argv' else 'utf-8'
                     if encoding not in ('utf-8', 'gbk', 'gb18030'):
@@ -1765,20 +1788,25 @@ def build_parser():
                    help='remote byte encoding for --argv (default: UTF-8)')
     p.add_argument('host')
     p.add_argument('command', nargs=argparse.REMAINDER)
-    for op in ('put', 'get'):
+    for op in ('cp', 'put', 'get'):
         p = sub.add_parser(op, parents=[session_options])
         p.add_argument('-t', '--timeout', type=nonnegative, default=DEFAULT_TIMEOUT,
                        help='timeout per PTY step in seconds')
-        p.add_argument('--transport', choices=('pty', 'fast'),
-                       help='both modes use short commands on daemons >=1.9.4')
-        p.add_argument('host')
-        p.add_argument('local' if op == 'put' else 'remote')
-        p.add_argument('remote' if op == 'put' else 'local')
-        if op == 'put':
+        if op == 'cp':
+            p.add_argument('src', metavar='SRC', help='local path or HOST:/path, SLOT:/path, HOST#SLOT:/path')
+            p.add_argument('dst', metavar='DST', help='destination, with exactly one remote endpoint')
+        else:
+            p.add_argument('--transport', choices=('pty', 'fast'),
+                           help='legacy selector; both modes adapt automatically on daemons >=1.9.5')
+            p.add_argument('host')
+            p.add_argument('local' if op == 'put' else 'remote')
+            p.add_argument('remote' if op == 'put' else 'local')
+        if op != 'get':
             p.add_argument('--backup', action='store_true')
             p.add_argument('--clear-pyc', action='store_true')
             p.add_argument('--force-lf', action='store_true')
-            p.add_argument('--mode', default='0644')
+            p.add_argument('--mode', default='0644' if op == 'put' else None,
+                           help='remote upload permissions (default 0644)')
     return parser
 
 
@@ -1804,6 +1832,50 @@ def parse_cli(argv=None):
         args.timeout = tail.parse_args(args.command[1:]).timeout
         args.command = args.command[:1]
     return args
+
+
+def transfer_file(args):
+    if args.op == 'cp':
+        left, right = copy_endpoint(args.src), copy_endpoint(args.dst)
+        if (left is None) == (right is None):
+            raise ValueError('cp requires one local path and one remote endpoint (HOST:/path or SLOT:/path)')
+        direction = 'put' if left is None else 'get'
+        selector, path_slot, remote = left or right
+        if path_slot is not None and args.slot is not None and path_slot != args.slot:
+            raise ValueError('the remote endpoint slot conflicts with --slot')
+        host, slot = copy_session(selector, path_slot or args.slot)
+        local = args.src if left is None else args.dst
+        if direction == 'get' and any((args.mode is not None, args.backup, args.clear_pyc, args.force_lf)):
+            raise ValueError('--mode, --backup, --clear-pyc and --force-lf apply only to uploads')
+        operation = 'transfer'
+        options = dict(remote=remote, direction=direction)
+    else:
+        direction, host, slot = args.op, args.host, args.slot
+        local = args.local
+        operation = direction + '_fast' if args.transport == 'fast' else direction
+        options = dict(remote=args.remote, prefer_fast=args.transport is None)
+    if direction == 'put':
+        if not Path(local).is_file():
+            raise ValueError('local source is not a regular file')
+        options.update(mode=args.mode if args.mode is not None else '0644',
+                       backup=args.backup, clear_pyc=args.clear_pyc,
+                       max_upload_block=transfer.FAST_UPLOAD_BLOCK, upload_progress=True)
+    else:
+        options['download_progress'] = True
+    try:
+        with stream_request(host, operation, args.timeout, slot=slot, **options) as (reader, send):
+            if direction == 'put':
+                result = transfer.upload_local(local, reader, send, args.force_lf)
+            else:
+                result = transfer.download_local(local, reader)
+    except transfer.RemoteError as exc:
+        if args.op == 'cp' and str(exc) == 'unknown operation':
+            raise RuntimeError('the running bridge daemon does not support cp; restart it with version 1.9.5 or newer') from exc
+        raise
+    print('{}: {} bytes, MD5 {}'.format(args.op, result['size'], result['md5']))
+    if result.get('sha256'):
+        print('SHA-256 {}'.format(result['sha256']))
+    return 0
 
 
 def main():
@@ -1889,26 +1961,8 @@ def main():
                 # Existing background daemons may still return unfiltered VT.
                 print(plain_command_output(result['output']))
             return int(result.get('rc', 0))
-        if args.op in ('put', 'get'):
-            options = dict(remote=args.remote)
-            if args.transport is None:
-                options['prefer_fast'] = True
-            if args.op == 'put':
-                if not Path(args.local).is_file():
-                    raise ValueError('local source is not a regular file')
-                options.update(mode=args.mode, backup=args.backup, clear_pyc=args.clear_pyc,
-                               max_upload_block=transfer.FAST_UPLOAD_BLOCK, upload_progress=True)
-            operation = args.op + '_fast' if args.transport == 'fast' else args.op
-            with stream_request(args.host, operation, args.timeout, slot=args.slot,
-                                **options) as (reader, send):
-                if args.op == 'put':
-                    result = transfer.upload_local(args.local, reader, send, args.force_lf)
-                else:
-                    result = transfer.download_local(args.local, reader)
-            print('{}: {} bytes, MD5 {}'.format(args.op, result['size'], result['md5']))
-            if result.get('sha256'):
-                print('SHA-256 {}'.format(result['sha256']))
-            return 0
+        if args.op in ('cp', 'put', 'get'):
+            return transfer_file(args)
         if args.op == 'status':
             result = ping(args.host, args.slot)
             print(json.dumps(result or dict(ok=False, status='disconnected',

@@ -501,6 +501,30 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(args.timeout, 120)
         self.assertEqual(args.command, ['echo hi'])
 
+    def test_copy_endpoint_distinguishes_windows_paths_and_named_sessions(self):
+        for local in (r'C:\work\a.bin', 'd:/work/a.bin', 'E:relative.bin', r'\\share\dir\a.bin'):
+            self.assertIsNone(rb.copy_endpoint(local))
+        self.assertEqual(rb.copy_endpoint('bastion:/var/data/file'), ('bastion', None, '/var/data/file'))
+        self.assertEqual(rb.copy_endpoint('bastion#git:~/file'), ('bastion', 'git', '~/file'))
+        self.assertEqual(rb.copy_endpoint('[2001:db8::1]:/var/data'), ('2001:db8::1', None, '/var/data'))
+        sessions = [('host-a', None), ('host-a', 'git'), ('host-b', 'lab'), ('host-c', 'git')]
+        with mock.patch.object(rb, 'list_sessions', return_value=iter(sessions)):
+            self.assertEqual(rb.copy_session('host-a', None), ('host-a', None))
+        with mock.patch.object(rb, 'list_sessions', return_value=iter(sessions)):
+            self.assertEqual(rb.copy_session('lab', None), ('host-b', 'lab'))
+        with mock.patch.object(rb, 'list_sessions', return_value=iter(sessions)):
+            self.assertEqual(rb.copy_session('host-b', None), ('host-b', 'lab'))
+        with mock.patch.object(rb, 'list_sessions', return_value=iter(sessions)):
+            with self.assertRaisesRegex(ValueError, 'multiple sessions'):
+                rb.copy_session('git', None)
+        self.assertEqual(rb.copy_session('host-c', 'git'), ('host-c', 'git'))
+        with self.assertRaisesRegex(ValueError, 'one local path'):
+            rb.transfer_file(rb.parse_cli(['cp', 'C:/source', 'D:/target']))
+        with self.assertRaisesRegex(ValueError, 'one local path'):
+            rb.transfer_file(rb.parse_cli(['cp', 'one:/source', 'two:/target']))
+        with self.assertRaisesRegex(ValueError, 'only to uploads'):
+            rb.transfer_file(rb.parse_cli(['cp', '--mode', '0644', 'host:/source', 'D:/target']))
+
     def test_stop_all_cli_requires_an_exclusive_target(self):
         args = rb.parse_cli(['stop', '--all'])
         self.assertTrue(args.all_sessions)

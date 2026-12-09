@@ -25,7 +25,17 @@ FRAME_LIMIT = 64 * 1024
 FRAGMENT_LINE_BYTES = 200
 FRAGMENT_DATA_BYTES = 64
 FRAGMENT_ATTEMPTS = 3
-DOWNLOAD_BLOCK = 8 * 1024 * 1024
+DOWNLOAD_BLOCK = 32 * 1024
+MIN_DOWNLOAD_BLOCK = 8 * 1024
+MAX_DOWNLOAD_BLOCK = 64 * 1024
+DOWNLOAD_PROBE_AFTER = 8
+DOWNLOAD_RETRIES = 8
+UPLOAD_CHUNK = 160
+UPLOAD_RETRIES = 3
+RETRY_WINDOW_TIMEOUT = 45
+REPAIR_TIMEOUT = 180
+REPAIR_WINDOW = 8 * 1024 * 1024
+REMOTE_BASE64 = '/usr/bin/base64'
 DOWNLOAD_STEP_TIMEOUT = 180
 TRANSFER_IDLE_TIMEOUT = 25
 FILE_RPC_IDLE_TIMEOUT = 240
@@ -167,6 +177,26 @@ def blocks(reader, force_lf=False, block_size=BLOCK):
             yield data[i:i + block_size]
 
 
+def progress_reporter(send, enabled):
+    next_update = time.monotonic() + 5
+
+    def report(offset):
+        nonlocal next_update
+        now = time.monotonic()
+        if enabled and now >= next_update:
+            send(dict(progress=True, offset=offset))
+            next_update = now + 5
+
+    return report
+
+
+def retry_timeout(deadline, timeout):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RemoteError('file transfer recovery time budget exhausted', 124)
+    return min(timeout or remaining, remaining)
+
+
 class RemoteFiles:
     """Caller holds the session execution lock throughout a transaction."""
     def __init__(self, execute, timeout, download_timeout=None, trace_failure=None):
@@ -286,18 +316,25 @@ class RemoteFiles:
             raise RuntimeError('remote file step failed (exit {}): {}'.format(rc, output))
         return rc, output
 
-    def base64_tool(self, *, decode, timeout):
-        mode, source, expected = ('-d', 'YQ==', 'a') if decode else ('-w0', 'a', 'YQ==')
-        if self.run_short('test -x /usr/bin/base64', check=False, timeout=timeout)[0] == 0:
-            return '/usr/bin/base64'
-        rc, output = self.run_short("printf %s '{}' | command base64 {}".format(source, mode),
-                                    check=False, timeout=timeout)
-        if rc or output.strip() != expected:
-            raise RuntimeError('remote base64 does not support stdin with ' + mode + '; install /usr/bin/base64')
-        return 'command base64'
+    def retryable_step(self, command, timeout):
+        try:
+            return self.run_short(command, check=False, timeout=timeout)
+        except RuntimeError as exc:
+            # Only retry a command with known or recovered shell boundaries.
+            if not getattr(exc, 'recovered', False):
+                raise
+            return exc.rc, ''
 
-    def size_and_sha256(self, path, timeout):
-        size_command, hash_command = 'wc -c < ' + path, 'sha256sum < ' + path
+    def probe_base64(self, *, decode, timeout):
+        sample, args, expected = ('YQ==', ' -d', 'a') if decode else ('a', '', 'YQ==')
+        command = "printf %s '{}' | {}{}".format(sample, REMOTE_BASE64, args)
+        rc, output = self.run_short(command, check=False, timeout=timeout)
+        if rc or output.strip() != expected:
+            raise RuntimeError(REMOTE_BASE64 + ' is missing or did not pass the remote stdin probe')
+
+    def size_and_sha256(self, path, timeout, *, use_stat=False):
+        size_command = ('stat -Lc %s -- ' if use_stat else 'wc -c < ') + path
+        hash_command = 'sha256sum < ' + path
         combined = size_command + ' && ' + hash_command
         if needs_script(combined):
             size = self.run_short(size_command, timeout=timeout)[1].strip()
@@ -310,33 +347,244 @@ class RemoteFiles:
             raise RuntimeError('invalid remote file size or SHA-256')
         return int(size), digest[0]
 
-    def download(self, path, send, stream=None):
-        timeout = self.download_timeout
-        self.run_short('test -f ' + path, timeout=timeout)
-        size, expected_sha256 = self.size_and_sha256(path, timeout)
-        local_md5, local_sha256 = md5(), hashlib.sha256()
-        if size:
-            tool = self.base64_tool(decode=False, timeout=timeout)
-            for offset in range(0, size, DOWNLOAD_BLOCK):
-                if size <= DOWNLOAD_BLOCK:
-                    command = '{} -w0 < {}'.format(tool, path)
-                else:
-                    command = 'dd bs={} skip={} count=1 status=none < {} | {} -w0'.format(
-                        DOWNLOAD_BLOCK, offset // DOWNLOAD_BLOCK, path, tool)
-                _, output = self.run_short(command, timeout=timeout)
+    @staticmethod
+    def read_window(path, offset, window, program):
+        # Window sizes are powers of two, so downsizing preserves this offset.
+        block, remainder = divmod(offset, window)
+        if remainder:
+            raise ValueError('unaligned transfer window')
+        return 'dd bs={} skip={} count=1 2>/dev/null < {} | {}'.format(window, block, path, program)
+
+    def read_slice(self, path, offset, size, window, timeout, report, expected_sha256=None):
+        deadline = None
+        for attempt in range(DOWNLOAD_RETRIES + 1):
+            limit = timeout if deadline is None else retry_timeout(deadline, timeout)
+            rc, output = self.retryable_step(self.read_window(path, offset, window, REMOTE_BASE64), limit)
+            count = min(window, size - offset)
+            if rc:
+                reason = 'remote_exit_{}'.format(rc)
+            else:
                 try:
                     data = base64.b64decode(''.join(output.split()), validate=True)
-                except (ValueError, binascii.Error) as exc:
-                    raise RuntimeError('invalid base64 download at byte {}'.format(offset)) from exc
-                if len(data) != min(DOWNLOAD_BLOCK, size - offset):
-                    raise RuntimeError('download size mismatch at byte {}'.format(offset))
-                local_md5.update(data)
-                local_sha256.update(data)
-                for index in range(0, len(data), BLOCK):
-                    send(block_frame(offset + index, data[index:index + BLOCK], stream))
-        if local_sha256.hexdigest() != expected_sha256:
-            raise RuntimeError('remote file changed or download SHA-256 verification failed')
-        return dict(size=size, md5=local_md5.hexdigest(), sha256=expected_sha256)
+                except (ValueError, binascii.Error):
+                    reason = 'base64_decode'
+                else:
+                    if len(data) != count:
+                        reason = 'length_expected_{}_received_{}'.format(count, len(data))
+                    elif expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
+                        reason = 'slice_sha256'
+                    else:
+                        LOG.debug('download_slice_verified offset=%d bytes=%d window=%d retries=%d',
+                                  offset, count, window, attempt)
+                        return data, window, attempt
+            if attempt == DOWNLOAD_RETRIES:
+                break
+            smaller = max(MIN_DOWNLOAD_BLOCK, window // 2)
+            LOG.info('download_slice_retry offset=%d bytes=%d window=%d next_window=%d retry=%d reason=%s',
+                     offset, count, window, smaller, attempt + 1, reason)
+            report(offset)
+            if deadline is None:
+                deadline = time.monotonic() + RETRY_WINDOW_TIMEOUT
+            window = smaller
+        raise RuntimeError('download slice at byte {} could not be verified after {} retries ({})'.format(
+            offset, DOWNLOAD_RETRIES, reason))
+
+    def repair_ranges(self, path, size, minimum, read_local, repair, timeout, report):
+        """Bisect only differing ranges, then repair the affected leaves."""
+        deadline = time.monotonic() + REPAIR_TIMEOUT
+
+        def check(offset, window):
+            report(offset)
+            command = self.read_window(path, offset, window, 'sha256sum')
+            _, output = self.run_short(command, timeout=retry_timeout(deadline, timeout))
+            digest = re.fullmatch(r'([0-9a-f]{64})[ \t]+-', output.strip())
+            if not digest:
+                raise RuntimeError('remote range checksum could not be verified at byte {}'.format(offset))
+            expected = digest.group(1)
+            data = read_local(offset, min(window, size - offset))
+            if hashlib.sha256(data).hexdigest() == expected:
+                return 0
+            if window == minimum:
+                LOG.info('transfer_range_repair offset=%d bytes=%d', offset, len(data))
+                repair(offset, data, expected, deadline)
+                return 1
+            half = window // 2
+            repaired = check(offset, half)
+            if offset + half < size:
+                repaired += check(offset + half, half)
+            return repaired
+
+        window = max(minimum, min(REPAIR_WINDOW, 1 << (max(1, size) - 1).bit_length()))
+        return sum(check(offset, window) for offset in range(0, size, window))
+
+    def download(self, path, send, stream=None, *, progress=False):
+        timeout = self.download_timeout or DOWNLOAD_STEP_TIMEOUT
+        self.run_short('test -f ' + path, timeout=timeout)
+        size, expected_sha256 = self.size_and_sha256(path, timeout, use_stat=True)
+        if size:
+            self.probe_base64(decode=False, timeout=timeout)
+        report = progress_reporter(send, progress)
+        md5_hash, sha256 = md5(), hashlib.sha256()
+        window, ceiling, streak = DOWNLOAD_BLOCK, MAX_DOWNLOAD_BLOCK, 0
+        offset, retries = 0, 0
+        LOG.info('download_started bytes=%d window=%d min=%d max=%d',
+                 size, window, MIN_DOWNLOAD_BLOCK, ceiling)
+
+        # New clients receive progress while a verified copy is assembled.
+        # Legacy RPC clients continue receiving the original streaming frames.
+        holding = tempfile.TemporaryFile() if progress else contextlib.nullcontext()
+        with holding as staged:
+            while offset < size:
+                data, used, retry_count = self.read_slice(path, offset, size, window, timeout, report)
+                retries += retry_count
+                if retry_count:
+                    ceiling, streak = used, 0
+                elif len(data) == used:
+                    streak += 1
+                window = used
+                md5_hash.update(data)
+                sha256.update(data)
+                if staged is None:
+                    for index in range(0, len(data), BLOCK):
+                        send(block_frame(offset + index, data[index:index + BLOCK], stream))
+                else:
+                    staged.write(data)
+                offset += len(data)
+                report(offset)
+                candidate = window * 2
+                if (streak >= DOWNLOAD_PROBE_AFTER and candidate <= ceiling and
+                        offset % candidate == 0 and size - offset >= candidate):
+                    LOG.info('download_slice_probe offset=%d window=%d next_window=%d', offset, window, candidate)
+                    window, streak = candidate, 0
+
+            if sha256.hexdigest() != expected_sha256:
+                if staged is None:
+                    raise RuntimeError('remote file changed or download SHA-256 verification failed')
+                LOG.info('download_checksum_fallback bytes=%d', size)
+                if self.size_and_sha256(path, timeout, use_stat=True) != (size, expected_sha256):
+                    raise RuntimeError('remote file changed during download')
+
+                def local_read(position, count):
+                    staged.seek(position)
+                    return staged.read(count)
+
+                def repair(position, prior, expected, deadline):
+                    nonlocal retries
+                    data, _, count = self.read_slice(
+                        path, position, position + len(prior), MIN_DOWNLOAD_BLOCK,
+                        retry_timeout(deadline, timeout), report, expected_sha256=expected)
+                    staged.seek(position)
+                    staged.write(data)
+                    retries += count + 1
+
+                self.repair_ranges(path, size, MIN_DOWNLOAD_BLOCK, local_read, repair, timeout, report)
+                md5_hash, sha256 = md5(), hashlib.sha256()
+                staged.seek(0)
+                for data in blocks(staged, block_size=REPAIR_WINDOW):
+                    md5_hash.update(data)
+                    sha256.update(data)
+                if sha256.hexdigest() != expected_sha256:
+                    raise RuntimeError('download SHA-256 verification failed after range repair')
+
+            if staged is not None:
+                staged.seek(0)
+                offset = 0
+                for data in blocks(staged):
+                    send(block_frame(offset, data, stream))
+                    offset += len(data)
+        LOG.info('transfer_verified direction=download bytes=%d retries=%d sha256=%s',
+                 size, retries, expected_sha256)
+        return dict(size=size, md5=md5_hash.hexdigest(), sha256=expected_sha256, retries=retries)
+
+    def upload_chunks(self, source, path, timeout, report):
+        width = min(UPLOAD_CHUNK, FRAGMENT_LINE_BYTES - len("printf %s '' >> " + path))
+        width -= width % 4
+        minimum = min(width, 32)
+        offset, retries, attempts = 0, 0, 0
+        deadline = None
+        LOG.info('upload_chunks_started encoded_chunk=%d', width)
+        while True:
+            chunk = source.read(width // 4 * 3)
+            if not chunk:
+                break
+            data = base64.b64encode(chunk).decode('ascii')
+            operator = '>>' if offset else '>'
+            command = "printf %s '{}' {} {}".format(data, operator, path)
+            limit = timeout if deadline is None else retry_timeout(deadline, timeout)
+            rc, _ = self.retryable_step(command, limit)
+            if not rc:
+                offset += len(data)
+                attempts = 0
+                deadline = None
+                LOG.debug('upload_chunk_written offset=%d encoded_bytes=%d width=%d',
+                          offset - len(data), len(data), width)
+                report(offset)
+                continue
+            if attempts == UPLOAD_RETRIES:
+                raise RuntimeError('upload chunk at encoded byte {} failed after {} retries (remote exit {})'.format(
+                    offset, attempts, rc))
+            attempts += 1
+            retries += 1
+            smaller = max(minimum, (width // 8) * 4)
+            LOG.info('upload_chunk_retry offset=%d width=%d next_width=%d retry=%d remote_exit=%d',
+                     offset, width, smaller, attempts, rc)
+            if deadline is None:
+                deadline = time.monotonic() + RETRY_WINDOW_TIMEOUT
+            report(offset)
+            # The failing append may already have written some or all of its data.
+            self.run_short('truncate -s {} -- {}'.format(offset, path),
+                           timeout=retry_timeout(deadline, timeout))
+            source.seek(offset // 4 * 3)
+            width = smaller
+        if not offset:
+            self.run_short(': > ' + path, timeout=timeout)
+        return offset, retries
+
+    def repair_upload(self, source, path, encoded_size, timeout, report):
+        # Restore the expected length before comparing aligned digest ranges.
+        self.run_short('truncate -s {} -- {}'.format(encoded_size, path), timeout=timeout)
+        minimum = 128
+
+        def local_read(offset, count):
+            source.seek(offset // 4 * 3)
+            return base64.b64encode(source.read(count // 4 * 3))
+
+        def restore(offset, data, _expected, deadline):
+            digest = hashlib.sha256(data).hexdigest()
+            for attempt in range(UPLOAD_RETRIES + 1):
+                position = 0
+                while position < len(data):
+                    write = 'dd of={} bs=1 seek={} conv=notrunc 2>/dev/null'.format(path, offset + position)
+                    limit = FRAGMENT_LINE_BYTES - len("printf %s '' | " + write)
+                    chunk = data[position:position + min(limit, minimum >> attempt)].decode('ascii')
+                    command = "printf %s '{}' | {}".format(chunk, write)
+                    rc, _ = self.retryable_step(command, retry_timeout(deadline, timeout))
+                    if rc:
+                        break
+                    position += len(chunk)
+                if position == len(data):
+                    verify = self.read_window(path, offset, minimum, 'sha256sum')
+                    _, output = self.run_short(verify, timeout=retry_timeout(deadline, timeout))
+                    if output.split()[:1] == [digest]:
+                        return
+                if attempt < UPLOAD_RETRIES:
+                    LOG.info('upload_range_retry offset=%d retry=%d', offset, attempt + 1)
+                    report(offset)
+            raise RuntimeError('upload repair at encoded byte {} could not be verified'.format(offset))
+
+        return self.repair_ranges(path, encoded_size, minimum, local_read, restore, timeout, report)
+
+    def transfer(self, direction, request, reader, send, journal=None):
+        remote = request.get('remote')
+        if direction == 'get':
+            return self.download(remote_path(remote), send, progress=request.get('download_progress') is True)
+        client_block = request.get('max_upload_block', MIN_FAST_UPLOAD_BLOCK)
+        if type(client_block) is not int or client_block <= 0:
+            raise ValueError('invalid client upload block size')
+        return self.put(remote, reader, send, request.get('mode', '0644'),
+                        request.get('backup') is True, request.get('clear_pyc') is True,
+                        journal=journal, client_block=client_block,
+                        progress=request.get('upload_progress') is True)
 
     def put(self, remote, reader, send, mode, backup, clear_pyc, journal=None,
             client_block=MIN_FAST_UPLOAD_BLOCK, progress=False):
@@ -352,20 +600,21 @@ class RemoteFiles:
         def clean_upload(nonce, original_error, *, staging=True, output=True):
             scratch, part = files(nonce)
             commands = []
-            if output:
-                commands.append('rm -f -- {} {}.bak'.format(part, part))
             if staging:
                 commands.append('rm -rf -- ' + scratch)
-            if not commands:
-                return True
-            try:
-                for command in commands:
+            if output:
+                commands.append('rm -f -- {} {}.bak'.format(part, part))
+            failure = None
+            for command in commands:
+                try:
                     self.run_short(command, timeout=min(self.timeout or CLEANUP_TIMEOUT, CLEANUP_TIMEOUT),
                                    cleanup=True)
-            except Exception as exc:
+                except Exception as exc:
+                    failure = failure or exc
+            if failure is not None:
                 if original_error is None:
-                    raise
-                original_error.args = (str(original_error) + '; remote temporary file cleanup failed: ' + str(exc),)
+                    raise failure
+                original_error.args = (str(original_error) + '; remote temporary file cleanup failed: ' + str(failure),)
                 return False
             return True
 
@@ -396,11 +645,10 @@ class RemoteFiles:
         cache_path = remote_path(parent + '__pycache__/' + (name[:-3] if name.endswith('.py') else name)) + '.*.pyc'
         cleanup_part = 'rm -f -- {} {}.bak'.format(part, part)
         reserve_part = '(umask 077; set -C; : > {})'.format(part)
-        def decode_command(tool):
-            return '{} -d < {}/b > {}'.format(tool, scratch, part)
+        encoded_file = scratch + '/b'
+        decode = '{} -d < {} > {}'.format(REMOTE_BASE64, encoded_file, part)
         decompress_limit = 'gzip -dc -- {}/z > {}'.format(scratch, part)
-        commands = [commit, cleanup_part, reserve_part, decode_command('command base64'),
-                    decompress_limit]
+        commands = [commit, cleanup_part, reserve_part, decode, decompress_limit]
         if backup:
             commands.extend([backup_copy, backup_commit, 'test -e {} || test -L {}'.format(path, path)])
         if clear_pyc:
@@ -434,10 +682,10 @@ class RemoteFiles:
             compressed = zipped.tell() < offset and self.run_short(
                 'command -v gzip >/dev/null', check=False, timeout=timeout)[0] == 0
             LOG.info('upload_short_commands bytes=%d gzip=%s', offset, compressed)
-            tool = self.base64_tool(decode=True, timeout=timeout)
-            encoded_file = scratch + '/b'
+            self.probe_base64(decode=True, timeout=timeout)
             data_file = zipped if compressed else source
             data_file.seek(0)
+            report = progress_reporter(send, progress)
             error = None
             staged = created = False
             if journal is not None:
@@ -450,38 +698,31 @@ class RemoteFiles:
                 if rc:
                     staged = False
                     raise RuntimeError('unable to create remote upload staging directory (exit {})'.format(rc))
-                width = min(160, FRAGMENT_LINE_BYTES - len("printf %s '' >> " + encoded_file))
-                raw_block = width // 4 * 3
-                first, sent = True, 0
-                next_progress = time.monotonic() + 5
-                for chunk in blocks(data_file, block_size=raw_block):
-                    encoded = base64.b64encode(chunk).decode('ascii')
-                    self.run_short("printf %s '{}' {} {}".format(encoded, '>' if first else '>>',
-                                                                encoded_file), timeout=timeout)
-                    first = False
-                    sent += len(encoded)
-                    if progress and time.monotonic() >= next_progress:
-                        send(dict(progress=True, encoded_bytes=sent))
-                        next_progress = time.monotonic() + 5
-                if first:
-                    self.run_short(': > ' + encoded_file, timeout=timeout)
+                sent, retries = self.upload_chunks(data_file, encoded_file, timeout, report)
                 created = True
                 rc, _ = self.run_short(reserve_part, check=False, timeout=timeout)
                 if rc:
                     created = False
                     raise RuntimeError('unable to reserve remote upload destination temporary file (exit {})'.format(rc))
+                decode_steps = [decode]
                 if compressed:
-                    decode_gzip = '{} -d < {} > {}/z'.format(tool, encoded_file, scratch)
+                    decode_gzip = '{} -d < {} > {}/z'.format(REMOTE_BASE64, encoded_file, scratch)
                     combined = decode_gzip + ' && ' + decompress_limit
-                    if needs_script(combined):
-                        self.run_short(decode_gzip, timeout=timeout)
-                        self.run_short(decompress_limit, timeout=timeout)
-                    else:
-                        self.run_short(combined, timeout=timeout)
-                else:
-                    self.run_short(decode_command(tool), timeout=timeout)
-                if self.size_and_sha256(part, timeout) != (offset, sha256.hexdigest()):
-                    raise RuntimeError('uploaded file size or SHA-256 verification failed')
+                    decode_steps = [decode_gzip, decompress_limit] if needs_script(combined) else [combined]
+                expected = (offset, sha256.hexdigest())
+                for attempt in range(2):
+                    rc = 0
+                    for command in decode_steps:
+                        rc, _ = self.retryable_step(command, timeout)
+                        if rc:
+                            break
+                    if not rc and self.size_and_sha256(part, timeout) == expected:
+                        break
+                    if attempt:
+                        raise RuntimeError('uploaded file size or SHA-256 verification failed after repair')
+                    LOG.info('upload_checksum_fallback encoded_bytes=%d decode_exit=%d', sent, rc)
+                    report(sent)
+                    retries += max(1, self.repair_upload(data_file, encoded_file, sent, timeout, report))
                 if backup:
                     exists = self.run_short('test -e {} || test -L {}'.format(path, path), check=False)[0]
                     if exists == 0:
@@ -503,7 +744,9 @@ class RemoteFiles:
                         self.run_short('rm -f -- ' + cache_path)
                     except Exception as exc:
                         raise RuntimeError('file replaced, but clearing pyc failed: ' + str(exc)) from exc
-                return dict(size=offset, md5=digest.hexdigest(), sha256=sha256.hexdigest())
+                LOG.info('transfer_verified direction=upload bytes=%d retries=%d sha256=%s',
+                         offset, retries, expected[1])
+                return dict(size=offset, md5=digest.hexdigest(), sha256=expected[1], retries=retries)
             except BaseException as exc:
                 error = exc
                 raise
@@ -580,6 +823,8 @@ def receive_data(reader, targets):
     sha256 = {name: hashlib.sha256() for name in targets}
     while True:
         frame = read_frame(reader)
+        if frame.get('progress') is True:
+            continue
         if frame.get('done') is True:
             for name in targets:
                 meta = frame if name is None else frame.get(name, {})

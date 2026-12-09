@@ -372,7 +372,7 @@ class ShellRecoveryTests(unittest.TestCase):
                             self.assertFalse(list(root.glob('.rb-*.part')))
             self.assertTrue(s.ready)
 
-    def test_upload_corruption_detected_at_commit_and_staging_is_removed(self):
+    def test_upload_corruption_is_repaired_and_failed_repairs_leave_no_staging(self):
         with tempfile.TemporaryDirectory() as directory:
             s = self.open_session('bash')
             root = Path(directory)
@@ -380,22 +380,69 @@ class ShellRecoveryTests(unittest.TestCase):
             source.write_bytes(b'content')
             remote.write_bytes(b'original')
             execute = s._execute_locked
-            staging = []
+            staging, patches = [], []
+            permanent = False
+
             def corrupt(command, timeout, **options):
                 if command.startswith("printf %s 'Y29udGVudA=='"):
-                    staging.append(Path(command.split()[-1]).parent)
-                    command = command.replace('Y29u', 'Z29u')
+                    if ' | dd ' in command:
+                        patches.append(command)
+                        if permanent:
+                            command = command.replace('Y29u', 'Z29u', 1)
+                    else:
+                        staging.append(Path(command.split()[-1]).parent)
+                        command = command.replace('Y29u', 'Z29u', 1)
                 return execute(command, timeout, **options)
 
             s._execute_locked = corrupt
-            with self.file_rpc(s, 'put_fast', remote=str(remote)) as (reader, send):
-                with self.assertRaisesRegex(ft.RemoteError, 'uploaded file size or SHA-256'):
+            with self.file_rpc(s, 'transfer', direction='put', remote=str(remote)) as (reader, send):
+                result = ft.upload_local(source, reader, send, False)
+            self.assertEqual(result['sha256'], hashlib.sha256(b'content').hexdigest())
+            self.assertEqual(result['retries'], 1)
+            self.assertEqual(len(patches), 1)
+            self.assertEqual(remote.read_bytes(), b'content')
+
+            permanent = True
+            remote.write_bytes(b'original')
+            with self.file_rpc(s, 'transfer', direction='put', remote=str(remote)) as (reader, send):
+                with self.assertRaisesRegex(ft.RemoteError, 'upload repair at encoded byte 0'):
                     ft.upload_local(source, reader, send, False)
-            self.assertEqual(len(staging), 1)
-            self.assertFalse(staging[0].exists())
+            self.assertEqual(len(staging), 2)
+            self.assertEqual(len(patches), ft.UPLOAD_RETRIES + 2)
+            self.assertTrue(all(not path.exists() for path in staging))
             self.assertFalse(list(root.glob('.rb-*.part')))
             self.assertEqual(remote.read_bytes(), b'original')
             self.assertTrue(s.ready)
+
+    def test_upload_exit_72_rolls_back_the_current_append_and_shrinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s = self.open_pipe_session()
+            root = Path(directory)
+            source, remote = root / 'source', root / 'remote'
+            data = os.urandom(480)
+            source.write_bytes(data)
+            execute = s._execute_locked
+            calls = []
+            injected = False
+
+            def fail_one_append(command, timeout, **options):
+                nonlocal injected
+                rc, output = execute(command, timeout, **options)
+                if " >> /tmp/rb_" in command:
+                    calls.append(len(shlex.split(command)[2]))
+                    if not injected:
+                        injected = True
+                        return 72, output
+                return rc, output
+
+            s._execute_locked = fail_one_append
+            with self.file_rpc(s, 'transfer', direction='put', remote=str(remote)) as (reader, send):
+                result = ft.upload_local(source, reader, send, False)
+            self.assertEqual(result['retries'], 1)
+            self.assertEqual(remote.read_bytes(), data)
+            self.assertEqual(calls[:2], [160, 80])
+            self.assertTrue(s.ready)
+            self.assertFalse(s.needs_attach)
 
     def test_download_invalid_or_changed_base64_preserves_destination(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -405,35 +452,127 @@ class ShellRecoveryTests(unittest.TestCase):
             remote.write_bytes(b'abc')
             local.write_bytes(b'prior')
             execute = s._execute_locked
-            for trial, expected in (('YQ==', 'download size mismatch'), ('YWJk', 'download SHA-256'),
-                                    ('@!@', 'invalid base64 download')):
+            for trial, expected in (('YQ==', 'length_expected'), ('YWJk', 'slice_sha256'),
+                                    ('@!@', 'base64_decode')):
                 with self.subTest(trial=trial):
+                    attempts = []
+
                     def damage(command, timeout, **options):
                         rc, output = execute(command, timeout, **options)
-                        if command.startswith('/usr/bin/base64 -w0'):
+                        if command.startswith('dd ') and command.endswith(' | /usr/bin/base64'):
+                            attempts.append(command)
                             output = trial
                         return rc, output
 
                     s._execute_locked = damage
-                    with self.file_rpc(s, 'get_fast', remote=str(remote)) as (reader, _):
+                    with self.file_rpc(s, 'transfer', direction='get', remote=str(remote),
+                                       download_progress=True) as (reader, _):
                         with self.assertRaisesRegex(ft.RemoteError, expected):
                             ft.download_local(local, reader)
+                    self.assertEqual(len(attempts), ft.DOWNLOAD_RETRIES + 1 + (trial == 'YWJk'))
                     self.assertEqual(local.read_bytes(), b'prior')
                     self.assertFalse(Path(str(local) + '.part').exists())
                     self.assertTrue(s.ready)
+                    self.assertFalse(s.needs_attach)
 
-    def test_large_download_uses_aligned_windows_without_staging(self):
+    def test_large_download_converges_after_truncated_slices_without_staging(self):
         with tempfile.TemporaryDirectory() as directory:
             s = self.open_pipe_session()
             root = Path(directory)
             remote, local = root / 'remote', root / 'local'
-            content = os.urandom(8193)
-            remote.write_bytes(content)
-            with mock.patch.object(ft, 'DOWNLOAD_BLOCK', 4096), mock.patch.object(
-                    s, 'stage_packet', side_effect=AssertionError('unexpected staging')):
-                with self.file_rpc(s, 'get', remote=str(remote)) as (reader, _):
-                    ft.download_local(local, reader)
-            self.assertEqual(local.read_bytes(), content)
+            execute = s._execute_locked
+            windows = []
+            fault_sizes = set()
+
+            def truncate_tail(command, timeout, **options):
+                self.assertFalse(ft.needs_script(command), command)
+                rc, output = execute(command, timeout, **options)
+                if command.startswith('dd ') and command.endswith(' | /usr/bin/base64'):
+                    self.assertIn('2>/dev/null', command)
+                    fields = command.split()
+                    window = int(fields[1].split('=')[1])
+                    offset = window * int(fields[2].split('=')[1])
+                    windows.append((window, offset))
+                    if window in fault_sizes:
+                        fault_sizes.remove(window)
+                        output = output.rstrip()[:-2]
+                return rc, output
+
+            s._execute_locked = truncate_tail
+            with mock.patch.object(s, 'stage_packet', side_effect=AssertionError('unexpected staging')):
+                for mib, faults in ((0.5, (32768, 16384)), (1, (65536,)), (4, ())):
+                    with self.subTest(mib=mib):
+                        size = int(mib * 1024 * 1024)
+                        content = os.urandom(size)
+                        remote.write_bytes(content)
+                        windows.clear()
+                        fault_sizes.update(faults)
+                        with self.file_rpc(s, 'transfer', direction='get', remote=str(remote),
+                                           download_progress=True) as (reader, _):
+                            result = ft.download_local(local, reader)
+                        self.assertEqual(result['sha256'], hashlib.sha256(content).hexdigest())
+                        self.assertEqual(local.read_bytes(), content)
+                        self.assertFalse(fault_sizes)
+                        self.assertEqual(result['retries'], len(faults))
+                        self.assertLessEqual(max(window for window, _ in windows), 64 * 1024)
+                        if mib == 0.5:
+                            self.assertEqual(windows[:4], [(32768, 0), (16384, 0), (8192, 0), (8192, 8192)])
+                        elif mib == 1:
+                            position = next(i for i, (window, _) in enumerate(windows) if window == 65536)
+                            self.assertEqual(windows[position + 1], (32768, windows[position][1]))
+                        self.assertTrue(s.ready)
+                        self.assertFalse(s.needs_attach)
+
+    def test_download_sha256_fallback_rereads_only_the_damaged_range(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s = self.open_pipe_session()
+            root = Path(directory)
+            remote, local = root / 'remote', root / 'local'
+            data = os.urandom(70001)
+            remote.write_bytes(data)
+            execute = s._execute_locked
+            reads = []
+
+            def corrupt(command, timeout, **options):
+                rc, output = execute(command, timeout, **options)
+                if command.startswith('dd ') and command.endswith(' | /usr/bin/base64'):
+                    fields = command.split()
+                    window = int(fields[1].split('=')[1])
+                    offset = window * int(fields[2].split('=')[1])
+                    reads.append((window, offset))
+                    if (window, offset) == (32768, 32768):
+                        output = ('A' if output[0] != 'A' else 'B') + output[1:]
+                return rc, output
+
+            s._execute_locked = corrupt
+            with self.file_rpc(s, 'transfer', direction='get', remote=str(remote),
+                               download_progress=True) as (reader, _):
+                result = ft.download_local(local, reader)
+            self.assertEqual(local.read_bytes(), data)
+            self.assertEqual(result['retries'], 1)
+            self.assertEqual(reads, [(32768, 0), (32768, 32768), (32768, 65536), (8192, 32768)])
+
+    def test_cp_dispatches_both_directions_and_preserves_upload_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s = self.open_pipe_session()
+            root = Path(directory)
+            source, remote, restored = root / 'source', root / 'remote', root / 'restored'
+            source.write_bytes(b'first\r\nsecond\r\n')
+            remote.write_bytes(b'old')
+
+            def rpc(host, op, timeout, *, slot=None, **options):
+                self.assertEqual((host, slot, op), ('bastion', 'git', 'transfer'))
+                return self.file_rpc(s, op, timeout=timeout, **options)
+
+            endpoint = 'bastion#git:' + str(remote)
+            with mock.patch.object(rb, 'stream_request', rpc), mock.patch('sys.stdout', new_callable=io.StringIO):
+                args = rb.parse_cli(['cp', '--backup', '--force-lf', '--mode', '0600', str(source), endpoint])
+                self.assertEqual(rb.transfer_file(args), 0)
+                args = rb.parse_cli(['cp', endpoint, str(restored)])
+                self.assertEqual(rb.transfer_file(args), 0)
+            self.assertEqual(restored.read_bytes(), b'first\nsecond\n')
+            self.assertEqual(remote.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(Path(str(remote) + '.bak').read_bytes(), b'old')
 
     def test_multiline_exec_uses_terminal_even_when_file_download_is_unavailable(self):
         s = self.open_session('bash')
