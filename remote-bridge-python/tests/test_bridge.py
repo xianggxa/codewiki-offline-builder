@@ -419,7 +419,7 @@ class BridgeTests(unittest.TestCase):
             s.prepare()
         self.assertTrue(s.ready)
         self.assertEqual(s.pty_echo, 'off')
-        self.assertTrue(s.proc.writes[0].startswith('stty -echo -echonl;'))
+        self.assertTrue(s.proc.writes[0].startswith('if test -t 0;then stty -echo -echonl;'))
 
     def test_managed_write_resends_only_the_unwritten_tail_and_traces_prefix(self):
         s = self.session()

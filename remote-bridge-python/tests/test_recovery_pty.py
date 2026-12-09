@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import signal
 import sys
+import subprocess
 import threading
 import time
 import unittest
@@ -148,6 +149,46 @@ class ShellRecoveryTests(unittest.TestCase):
             worker.join(15)
             self.assertFalse(worker.is_alive())
 
+    def open_pipe_session(self):
+        bash = shutil.which('bash')
+        if not bash:
+            self.skipTest('bash is unavailable')
+        proc = subprocess.Popen([bash, '--noprofile', '--norc'], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+
+        class PipeTerminal:
+            fileobj = None
+
+            def write(self, line):
+                proc.stdin.write(line.replace('\r', '\n').encode())
+                proc.stdin.flush()
+
+            def isalive(self):
+                return proc.poll() is None
+
+            def recv(self, count):
+                return os.read(proc.stdout.fileno(), count)
+
+            def terminate(self, force=True):
+                proc.terminate()
+
+        s = rb.SSHSession('bash-without-tty', 0)
+        s.proc = PipeTerminal()
+        s.proc.fileobj = s.proc
+        s.running = s.raw_pty_reader = True
+        thread = threading.Thread(target=s._reader_loop, daemon=True)
+        thread.start()
+        def stop():
+            s.close()
+            proc.wait(timeout=4)
+            thread.join(4)
+            proc.stdin.close()
+            proc.stdout.close()
+
+        self.addCleanup(stop)
+        s.prepare()
+        return s
+
     def test_argv_round_trip_and_long_script_exact_streams(self):
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.dict(os.environ, {'HOME': directory}):
@@ -167,7 +208,9 @@ class ShellRecoveryTests(unittest.TestCase):
                     self.assertEqual(err.getvalue(), b'\x01err\r\n')
                     self.assertFalse(sentinel.exists())
                     self.assertEqual(list((Path(directory) / '.remote_bridge_tmp').iterdir()), [])
-                    self.assertTrue(all(len(w.encode()) <= ft.FRAGMENT_LINE_BYTES for w in s.proc.writes))
+                    stages = [w for w in s.proc.writes if w.startswith('_rbd=')]
+                    self.assertTrue(stages)
+                    self.assertTrue(all(len(w.encode()) <= ft.FRAGMENT_LINE_BYTES for w in stages))
 
     def test_long_script_timeout_cleans_staging_and_keeps_session(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -182,36 +225,6 @@ class ShellRecoveryTests(unittest.TestCase):
             self.assertEqual((out.getvalue(), err.getvalue()), (b'prefix', b'warning'))
             self.assertEqual(list((Path(directory) / '.remote_bridge_tmp').iterdir()), [])
             self.assertEqual(s.execute('printf still-ready', 2), (0, 'still-ready'))
-
-    def test_script_upload_retries_one_same_length_hex_corruption(self):
-        with tempfile.TemporaryDirectory() as directory:
-            s = self.open_session('bash')
-            root = Path(directory)
-            write = s.proc.write
-            corrupted = []
-
-            def corrupt_one_line(line):
-                match = re.search(r'[0-9a-f]{80,}', line)
-                if match and not corrupted:
-                    index = match.start()
-                    line = line[:index] + ('0' if line[index] != '0' else '1') + line[index + 1:]
-                    corrupted.append(index)
-                return write(line)
-
-            s.proc.write = corrupt_one_line
-            for size in (1, 288, 1200, 6144, 65536):
-                with self.subTest(size=size):
-                    src, dst = root / 'source.sh', root / 'remote.sh'
-                    prefix = '#!/bin/sh\nprintf "%s\\n" \'中文 +/=\'\n# '.encode()
-                    contents = b'x' if size == 1 else prefix + b'x' * (size - len(prefix) - 1) + b'\n'
-                    src.write_bytes(contents)
-                    with self.file_rpc(s, 'put', remote=str(dst)) as (reader, send):
-                        result = ft.upload_local(src, reader, send, False)
-                    self.assertEqual(result['sha256'], hashlib.sha256(contents).hexdigest())
-                    self.assertEqual(dst.read_bytes(), contents)
-            self.assertEqual(len(corrupted), 1)
-            self.assertTrue(all(len(w.encode()) <= ft.FRAGMENT_LINE_BYTES for w in s.proc.writes))
-            self.assertTrue(all('\n' not in w and not w.endswith('\\\r') for w in s.proc.writes))
 
     def test_gbk_keyword_and_plain_exec_timeout_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -320,223 +333,107 @@ class ShellRecoveryTests(unittest.TestCase):
                     self.assertEqual(list(Path(directory).iterdir()), [remote])
             self.assertEqual(s.execute('printf ok', 2), (0, 'ok'))
 
-    def test_fast_transfer_preserves_binary_data_with_fewer_shell_round_trips(self):
+    def test_short_transfers_without_remote_tty_or_working_path_base64(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bad_base64 = root / 'base64'
+            bad_base64.write_text('#!/bin/sh\nexit 9\n')
+            bad_base64.chmod(0o755)
+            with mock.patch.dict(os.environ, {'PATH': directory + os.pathsep + os.environ['PATH']}):
+                s = self.open_pipe_session()
+            self.assertEqual(s.pty_echo, 'no-tty')
+            source, remote, restored = root / 'source', root / 'remote', root / 'restored'
+            execute = s._execute_locked
+            lines = []
+            def verify_command(command, timeout, **options):
+                self.assertFalse(options.get('packed') or options.get('input_lines'))
+                self.assertFalse(ft.needs_script(command), command)
+                lines.append(command)
+                return execute(command, timeout, **options)
+
+            s._execute_locked = verify_command
+            with mock.patch.object(s, 'stage_packet', side_effect=AssertionError('unexpected staging')):
+                for data, compressed in (('一行测试\r\n'.encode() * 10000, True), (os.urandom(3072), False),
+                                         (b'', False)):
+                    for transport in ('', '_fast'):
+                        with self.subTest(size=len(data), transport=transport):
+                            lines.clear()
+                            source.write_bytes(data)
+                            with self.file_rpc(s, 'put' + transport, remote=str(remote)) as (reader, send):
+                                result = ft.upload_local(source, reader, send, False)
+                            self.assertEqual(any(c.startswith('gzip -dc ') for c in lines), compressed)
+                            self.assertEqual(result['sha256'], hashlib.sha256(data).hexdigest())
+                            self.assertEqual(remote.read_bytes(), data)
+                            with self.file_rpc(s, 'get' + transport, remote=str(remote)) as (reader, _):
+                                ft.download_local(restored, reader)
+                            self.assertEqual(restored.read_bytes(), data)
+                            scratch = next(c.split()[-1].rstrip(')') for c in lines if 'mkdir -- /tmp/rb_' in c)
+                            self.assertFalse(Path(scratch).exists())
+                            self.assertFalse(list(root.glob('.rb-*.part')))
+            self.assertTrue(s.ready)
+
+    def test_upload_corruption_detected_at_commit_and_staging_is_removed(self):
         with tempfile.TemporaryDirectory() as directory:
             s = self.open_session('bash')
             root = Path(directory)
-            source = root / 'source'
-            restored = root / 'restored'
-            payload = os.urandom(32768) + b'compressible text\r\n' * 2048
-            source.write_bytes(payload)
-            totals = {}
-            s.stage_packet = mock.Mock(wraps=s.stage_packet)
-            for mode, prefer_fast in (('standard', False), ('fast', True)):
-                destination = root / mode
-                before = len(s.proc.writes)
-                with self.file_rpc(s, 'put', remote=str(destination), prefer_fast=prefer_fast) as (reader, send):
-                    result = ft.upload_local(source, reader, send, False)
-                self.assertEqual(destination.read_bytes(), payload)
-                self.assertEqual(result['sha256'], hashlib.sha256(payload).hexdigest())
-                sent = len(s.proc.writes) - before
-                before = len(s.proc.writes)
-                with self.file_rpc(s, 'get', remote=str(destination), prefer_fast=prefer_fast) as (reader, _):
-                    ft.download_local(restored, reader)
-                self.assertEqual(restored.read_bytes(), payload)
-                totals[mode] = (sent, len(s.proc.writes) - before)
-            self.assertLess(totals['fast'][0], totals['standard'][0])
-            self.assertLess(totals['fast'][1], totals['standard'][1])
-            receivers = [call.args[0] for call in s.stage_packet.call_args_list
-                         if 'read -r tag off end n digest method extra' in call.args[0]]
-            self.assertEqual(len(receivers), 1)
-            self.assertEqual(s.last_file_operation['transport'], 'fast')
-            self.assertFalse(s.last_file_operation['fallback'])
-            self.assertEqual(s.execute('printf ok', 2), (0, 'ok'))
-
-    def test_fast_upload_retries_dropped_data_and_reduces_window_only_if_needed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            s = self.open_session('dash')
-            source, remote = Path(directory) / 'source', Path(directory) / 'target'
-            payload = os.urandom(ft.FAST_UPLOAD_BLOCK + 1024)
-            source.write_bytes(payload)
-            write = s.proc.write
-            for drops in (1, 2):
-                with self.subTest(drops=drops):
-                    remaining = drops
-                    rejected = 0
-
-                    def drop_data(wire):
-                        nonlocal remaining, rejected
-                        if remaining and wire.startswith(': 0 '):
-                            # Report success to simulate a drop after the local PTY accepted the burst.
-                            truncated, count = re.subn(r'(?<=\r): [A-Za-z0-9+/=]+\r', '', wire, count=1)
-                            if count:
-                                remaining -= 1
-                                rejected += 1
-                                write(truncated)
-                                return len(wire)
-                        return write(wire)
-
-                    s.proc.write = drop_data
-                    with self.assertLogs('remote_bridge', level='WARNING') as logs:
-                        with self.file_rpc(s, 'put_fast', remote=str(remote),
-                                           max_upload_block=ft.FAST_UPLOAD_BLOCK) as (reader, send):
-                            result = ft.upload_local(source, reader, send, False)
-                    self.assertEqual(rejected, drops)
-                    self.assertTrue(any('upload_batch_retry offset=0' in event for event in logs.output))
-                    self.assertEqual(s.last_file_operation['fallback'], drops == 2)
-                    self.assertEqual(result['sha256'], hashlib.sha256(payload).hexdigest())
-                    self.assertEqual(remote.read_bytes(), payload)
-            self.assertEqual(s.execute('printf ok', 2), (0, 'ok'))
-
-    def test_fast_upload_recovers_if_the_first_block_terminator_is_lost(self):
-        with tempfile.TemporaryDirectory() as directory:
-            s = self.open_session('dash')
-            source, remote = Path(directory) / 'source', Path(directory) / 'target'
-            payload = os.urandom(4096)
-            source.write_bytes(payload)
-            write = s.proc.write
-            dropped = False
-
-            def drop_tail(wire):
-                nonlocal dropped
-                if not dropped:
-                    tail = re.search(r'(?:^|(?<=\r)): rb_[0-9a-f]{16}\r', wire)
-                    if tail:
-                        dropped = True
-                        if tail.start():
-                            write(wire[:tail.start()])
-                        return len(wire)
-                return write(wire)
-
-            s.proc.write = drop_tail
-            with self.file_rpc(s, 'put_fast', remote=str(remote), timeout=1) as (reader, send):
-                ft.upload_local(source, reader, send, False)
-            self.assertTrue(dropped)
-            self.assertGreaterEqual(s.recovery_count, 1)
-            self.assertFalse(s.last_file_operation['fallback'])
-            self.assertTrue(s.ready)
-            self.assertEqual(remote.read_bytes(), payload)
-
-    def test_file_replies_ignore_stray_pty_prefix_in_both_transports(self):
-        with tempfile.TemporaryDirectory() as directory:
-            s = self.open_session('dash')
-            root = Path(directory)
-            src, remote, local = root / 'source', root / 'remote', root / 'download'
-            payload = os.urandom(10 * 1024)
-            src.write_bytes(payload)
-            execute = s._execute_locked
-
-            def noisy_command(command, timeout, **options):
-                if options.get('packed'):
-                    command = "printf H;\n" + command
-                return execute(command, timeout, **options)
-
-            s._execute_locked = noisy_command
-            for fast in (False, True):
-                with self.subTest(fast=fast, operation='put'):
-                    with self.file_rpc(s, 'put', remote=str(remote), prefer_fast=fast) as (reader, send):
-                        result = ft.upload_local(src, reader, send, False)
-                    self.assertEqual(result['sha256'], hashlib.sha256(payload).hexdigest())
-                    self.assertEqual(remote.read_bytes(), payload)
-                    if fast:
-                        self.assertFalse(s.last_file_operation['fallback'])
-                with self.subTest(fast=fast, operation='get'):
-                    with self.file_rpc(s, 'get', remote=str(src), prefer_fast=fast) as (reader, _):
-                        ft.download_local(local, reader)
-                    self.assertEqual(local.read_bytes(), payload)
-                    if fast:
-                        self.assertFalse(s.last_file_operation['fallback'])
-            self.assertEqual(s.execute('printf ok', 2), (0, 'ok'))
-
-    def test_metadata_retries_damage_inside_frame_and_preserves_existing_target(self):
-        with tempfile.TemporaryDirectory() as directory:
-            s = self.open_session('dash')
-            remote, local = Path(directory) / 'remote', Path(directory) / 'download'
-            remote.write_bytes(b'expected')
-            execute = s._execute_locked
-            mutations = []
-            permanent = False
-
-            def corrupt_metadata(command, timeout, **options):
-                rc, output = execute(command, timeout, **options)
-                if rc == 0 and 'm=$(md5sum' in command and (permanent or not mutations):
-                    output, count = re.subn(r' ([0-9a-f]{64})>', r' H\1>', output)
-                    mutations.append(count)
-                return rc, output
-
-            s._execute_locked = corrupt_metadata
-            with self.file_rpc(s, 'get', remote=str(remote)) as (reader, _):
-                ft.download_local(local, reader)
-            self.assertEqual(local.read_bytes(), b'expected')
-            self.assertEqual(mutations, [1])
-            permanent = True
-            local.write_bytes(b'original')
-            with self.file_rpc(s, 'get', remote=str(remote)) as (reader, _):
-                with self.assertRaisesRegex(ft.RemoteError, 'invalid remote file metadata'):
-                    ft.download_local(local, reader)
-            self.assertEqual(mutations, [1, 1, 1])
-            self.assertEqual(local.read_bytes(), b'original')
-            self.assertFalse(local.with_suffix('.part').exists())
-
-    def test_short_remote_read_reports_expected_length_and_keeps_session_ready(self):
-        with tempfile.TemporaryDirectory() as directory:
-            s = self.open_session('dash')
-            remote, local = Path(directory) / 'remote', Path(directory) / 'download'
-            remote.write_bytes(os.urandom(10 * 1024))
-            local.write_bytes(b'original')
-            execute = s._execute_locked
-            s.trace_pty = True
-
-            def shorten_read(command, timeout, **options):
-                # The remote computes the correct checksum for the short payload.
-                if 'skip="$block" count=1' in command:
-                    command = command.replace('skip="$block" count=1', 'skip="$block" count=0')
-                return execute(command, timeout, **options)
-
-            s._execute_locked = shorten_read
-            with self.assertLogs('remote_bridge', level='DEBUG') as trace:
-                with self.file_rpc(s, 'get_fast', remote=str(remote)) as (reader, _):
-                    with self.assertRaisesRegex(ft.RemoteError, 'expected 8192 bytes, decoded 0'):
-                        ft.download_local(local, reader)
-            self.assertTrue(any('pty_failure framing=download_block raw_hex=' in item for item in trace.output))
-            self.assertTrue(any('rendered_repr=' in item for item in trace.output))
-            self.assertEqual(local.read_bytes(), b'original')
-            self.assertFalse(local.with_suffix('.part').exists())
-            self.assertTrue(s.ready)
-            self.assertEqual(s.execute('printf ok', 2), (0, 'ok'))
-
-    def test_stalled_native_cleanup_write_returns_original_error_within_budget(self):
-        with tempfile.TemporaryDirectory() as directory:
-            s = self.open_session('dash')
-            remote = Path(directory) / 'target'
+            source, remote = root / 'local', root / 'remote'
+            source.write_bytes(b'content')
             remote.write_bytes(b'original')
-            write = s.proc.write
-            attempted, release = threading.Event(), threading.Event()
+            execute = s._execute_locked
+            staging = []
+            def corrupt(command, timeout, **options):
+                if command.startswith("printf %s 'Y29udGVudA=='"):
+                    staging.append(Path(command.split()[-1]).parent)
+                    command = command.replace('Y29u', 'Z29u')
+                return execute(command, timeout, **options)
 
-            def blocking_cleanup(wire):
-                if 'rm -f --' in wire:
-                    attempted.set()
-                    release.wait(5)
-                    return len(wire)
-                return write(wire)
+            s._execute_locked = corrupt
+            with self.file_rpc(s, 'put_fast', remote=str(remote)) as (reader, send):
+                with self.assertRaisesRegex(ft.RemoteError, 'uploaded file size or SHA-256'):
+                    ft.upload_local(source, reader, send, False)
+            self.assertEqual(len(staging), 1)
+            self.assertFalse(staging[0].exists())
+            self.assertFalse(list(root.glob('.rb-*.part')))
+            self.assertEqual(remote.read_bytes(), b'original')
+            self.assertTrue(s.ready)
 
-            s.proc.write = blocking_cleanup
-            entered = time.monotonic()
-            try:
-                with mock.patch.object(ft, 'CLEANUP_TIMEOUT', .25):
-                    with self.file_rpc(s, 'put', remote=str(remote)) as (reader, send):
-                        self.assertTrue(ft.read_frame(reader)['ready'])
-                        send(ft.block_frame(9, b'invalid offset'))
-                        with self.assertRaisesRegex(ft.RemoteError, 'transfer offset mismatch'):
-                            ft.read_frame(reader)
-                self.assertTrue(attempted.is_set())
-                self.assertLess(time.monotonic() - entered, 2)
-                self.assertTrue(s.write_stalled)
-                self.assertFalse(s.ready)
-                self.assertEqual(remote.read_bytes(), b'original')
-                self.assertEqual(len(list(Path(directory).glob('*.part'))), 1)
-            finally:
-                release.set()
+    def test_download_invalid_or_changed_base64_preserves_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s = self.open_session('bash')
+            root = Path(directory)
+            remote, local = root / 'remote', root / 'local'
+            remote.write_bytes(b'abc')
+            local.write_bytes(b'prior')
+            execute = s._execute_locked
+            for trial, expected in (('YQ==', 'download size mismatch'), ('YWJk', 'download SHA-256'),
+                                    ('@!@', 'invalid base64 download')):
+                with self.subTest(trial=trial):
+                    def damage(command, timeout, **options):
+                        rc, output = execute(command, timeout, **options)
+                        if command.startswith('/usr/bin/base64 -w0'):
+                            output = trial
+                        return rc, output
+
+                    s._execute_locked = damage
+                    with self.file_rpc(s, 'get_fast', remote=str(remote)) as (reader, _):
+                        with self.assertRaisesRegex(ft.RemoteError, expected):
+                            ft.download_local(local, reader)
+                    self.assertEqual(local.read_bytes(), b'prior')
+                    self.assertFalse(Path(str(local) + '.part').exists())
+                    self.assertTrue(s.ready)
+
+    def test_large_download_uses_aligned_windows_without_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s = self.open_pipe_session()
+            root = Path(directory)
+            remote, local = root / 'remote', root / 'local'
+            content = os.urandom(8193)
+            remote.write_bytes(content)
+            with mock.patch.object(ft, 'DOWNLOAD_BLOCK', 4096), mock.patch.object(
+                    s, 'stage_packet', side_effect=AssertionError('unexpected staging')):
+                with self.file_rpc(s, 'get', remote=str(remote)) as (reader, _):
+                    ft.download_local(local, reader)
+            self.assertEqual(local.read_bytes(), content)
 
     def test_multiline_exec_uses_terminal_even_when_file_download_is_unavailable(self):
         s = self.open_session('bash')

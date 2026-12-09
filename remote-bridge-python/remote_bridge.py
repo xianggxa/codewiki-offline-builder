@@ -42,7 +42,7 @@ PTY_REPLY_TIMEOUT = 15
 PTY_WRITE_BATCH_BYTES = 768
 CLEANUP_RECOVERY_TIMEOUT = 1.5
 DEFAULT_PTY_READER = 'incremental'
-VERSION = '1.9.3'
+VERSION = '1.9.4'
 FAST_PYWINPTY_VERSION = '3.1.2'
 LOG = logging.getLogger('remote_bridge')
 LOG.addHandler(logging.NullHandler())
@@ -916,17 +916,20 @@ class SSHSession:
         deadline = time.monotonic() + timeout
         self.capture_start()
         try:
-            self.write_managed("stty -echo -echonl;printf '\\n@%s{{\\n' {0};"
-                               "LC_ALL=C stty -a;printf '\\n@%s}}\\n' {0}\r".format(nonce),
+            self.write_managed("if test -t 0;then stty -echo -echonl;fi;printf '\\n@%s{{\\n' {0};"
+                               "if test -t 0;then LC_ALL=C stty -a;else printf 'no-tty\\n';fi;"
+                               "printf '\\n@%s}}\\n' {0}\r".format(nonce),
                                'echo_probe', deadline)
             match = self.wait_for(lambda text: pattern.search(plain_command_output(text)), time_left(deadline))
             flags = match.group(1)
             flag = re.search(r'(?:^|[\s;])(-?echo)(?=[\s;]|$)', flags)
             self.pty_echo = 'unconfirmed'
-            if flag:
+            if flags.strip() == 'no-tty':
+                self.pty_echo = 'no-tty'
+            elif flag:
                 self.pty_echo = 'off' if flag.group(1) == '-echo' else 'on'
             LOG.info('pty_echo status=%s', self.pty_echo)
-            if self.pty_echo != 'off':
+            if self.pty_echo not in ('off', 'no-tty'):
                 raise RuntimeError('remote stty did not confirm echo is disabled')
         except Exception:
             self.trace_failure('echo_probe')
@@ -1007,7 +1010,7 @@ class SSHSession:
             self._recovery_filter = TerminalControlFilter()
             part = secrets.token_hex(16)
             marker = '__REMOTE_BRIDGE_RECOVERED_' + part + '__'
-            self.write_managed("stty sane -echo -echonl && printf '\\n%s%s\\n' "
+            self.write_managed("( ! test -t 0 || stty sane -echo -echonl ) && printf '\\n%s%s\\n' "
                                "'__REMOTE_BRIDGE_RECOVERED_' '" + part + "__'\r", 'recovery', deadline)
             if not self._wait_for_recovery_marker(re.compile(re.escape(marker)),
                                                   time_left(deadline, RECOVERY_PROBE_TIMEOUT)):
@@ -1015,7 +1018,8 @@ class SSHSession:
             self.ready = self.alive()
             restored = self.ready
             if restored:
-                self.pty_echo = 'off'
+                if self.pty_echo != 'no-tty':
+                    self.pty_echo = 'off'
                 self.recovery_count += 1
                 self.last_recovery = int(time.time())
                 with self.attach_lock:
@@ -1099,7 +1103,7 @@ class SSHSession:
             self.write_managed('\x03', 'stage_interrupt', deadline)
             nonce = secrets.token_hex(8)
             marker = re.compile('@' + nonce + '!')
-            self.packet_exchange("stty -echo -echonl && printf '\\n@%s!\\n' " + nonce, marker,
+            self.packet_exchange("( ! test -t 0 || stty -echo -echonl ) && printf '\\n@%s!\\n' " + nonce, marker,
                                  time_left(deadline, RECOVERY_PROBE_TIMEOUT), 'stage_recovery')
             self.ready = self.alive()
             if self.ready:
@@ -1397,7 +1401,7 @@ class BridgeServer:
         conn.settimeout(transfer.TRANSFER_IDLE_TIMEOUT)
         step_timeout = min(timeout or transfer.DOWNLOAD_STEP_TIMEOUT, transfer.DOWNLOAD_STEP_TIMEOUT)
         files = transfer.RemoteFiles(session._execute_locked, timeout, download_timeout=step_timeout,
-                                     fast=fast, trace_failure=session.trace_failure)
+                                     trace_failure=session.trace_failure)
         send = lambda frame: send_json(conn, frame)
         with session.exec_lock, conn.makefile('rb') as reader:
             session.file_operation = op
@@ -1405,17 +1409,15 @@ class BridgeServer:
             LOG.info('file_operation_started op=%s timeout=%s', op, timeout)
             terminal = dict(op=op, state='failed', rc=255)
             if fast:
-                terminal['transport'] = 'fast'
+                terminal.update(transport='fast', fallback=False)
             try:
-                if op in ('put', 'get'):
-                    echo_timeout = PTY_WRITE_TIMEOUT + PTY_REPLY_TIMEOUT
-                    session.verify_echo_off(min(timeout or echo_timeout, echo_timeout))
                 if op == 'put':
                     key = hashlib.sha256(path.encode('utf-8')).hexdigest()
                     journal = session_dir(self.slot) / 'upload-recovery' / host_key(self.host) / key
-                    result = files.put(path, reader, send, req.get('mode', '0644'),
+                    result = files.put(req['remote'], reader, send, req.get('mode', '0644'),
                                        req.get('backup') is True, req.get('clear_pyc') is True,
-                                       journal=journal, client_block=client_block)
+                                       journal=journal, client_block=client_block,
+                                       progress=req.get('upload_progress') is True)
                 elif op == 'get':
                     result = files.download(path, send)
                 else:
@@ -1432,8 +1434,6 @@ class BridgeServer:
                                 error_type=type(exc).__name__)
                 raise
             finally:
-                if fast:
-                    terminal['fallback'] = files.fell_back
                 LOG.info('file_operation_finished op=%s state=%s rc=%s phase=%s',
                          op, terminal['state'], terminal['rc'], terminal.get('phase'))
                 session.last_file_operation = terminal
@@ -1770,7 +1770,7 @@ def build_parser():
         p.add_argument('-t', '--timeout', type=nonnegative, default=DEFAULT_TIMEOUT,
                        help='timeout per PTY step in seconds')
         p.add_argument('--transport', choices=('pty', 'fast'),
-                       help='defaults to batched PTY on compatible daemons; pty forces small blocks')
+                       help='both modes use short commands on daemons >=1.9.4')
         p.add_argument('host')
         p.add_argument('local' if op == 'put' else 'remote')
         p.add_argument('remote' if op == 'put' else 'local')
@@ -1897,7 +1897,7 @@ def main():
                 if not Path(args.local).is_file():
                     raise ValueError('local source is not a regular file')
                 options.update(mode=args.mode, backup=args.backup, clear_pyc=args.clear_pyc,
-                               max_upload_block=transfer.FAST_UPLOAD_BLOCK)
+                               max_upload_block=transfer.FAST_UPLOAD_BLOCK, upload_progress=True)
             operation = args.op + '_fast' if args.transport == 'fast' else args.op
             with stream_request(args.host, operation, args.timeout, slot=args.slot,
                                 **options) as (reader, send):
